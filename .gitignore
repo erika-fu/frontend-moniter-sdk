@@ -16,7 +16,7 @@ docs/
 !docs/
 !docs/*.md
 
-.scratch/
+
 server/data/
 public-smoke/
 docs/server.md
