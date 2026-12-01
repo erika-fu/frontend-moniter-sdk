@@ -109,7 +109,6 @@ observeReplay({
 
 录屏包含 DOM 结构和用户交互。输入值虽然默认脱敏，但页面文本、属性和未屏蔽区域仍可能包含敏感信息，接入前应按业务页面配置屏蔽范围。
 
-<<<<<<< Updated upstream
 ## 2. 环形缓存与片段轮换
 
 「环形缓存」是比喻，不是真的画了个圆：容量有限，新事件进来，太旧或超限的事件被丢掉，始终只保留**最近一段**，避免从打开页面起一直攒全量录制把内存和上传打爆。
@@ -151,7 +150,6 @@ FullSnapshot 不进环形缓冲，单独保存在 `snapshot`；它之前的 Meta
                          rotateSession
                               ↓
                     新 replayId + 新 snapshot + 再缓冲
-=======
 ## 2. 录制与上报的数据结构
 
 rrweb 不是视频或截图采集器，也不直接发送网络请求。`record()` 通过 `emit` 回调产生按时间排序的 JSON 事件流；播放器先用完整快照恢复页面，再依次应用 DOM 变化和用户操作。可以将其理解为“初始页面状态 + 后续操作日志”。
@@ -249,7 +247,7 @@ type eventWithTime = {
 
 其中外层 `type: 3` 表示增量事件，`source: 2` 表示鼠标/指针交互，内层 `type: 2` 表示 Click，`id` 指向被点击的序列化 DOM 节点。
 
-当前 SDK 开启完整 DOM、DOM Mutation、离散鼠标/指针交互、输入、滚动、视口、媒体、样式和文本选择等观察，并明确设置 `mousemove: false`。默认不会采集连续鼠标/触摸/拖动轨迹、Canvas 绘图指令、字体数据、网络请求、Console 日志、屏幕视频、图片像素或跨域 iframe 内部内容。输入值默认替换为 `*`；被屏蔽元素的子树不会序列化，但未屏蔽的页面文本和属性仍可能包含敏感信息。
+当前 SDK 开启完整 DOM、DOM Mutation、离散鼠标/指针交互、连续鼠标/触摸/拖动轨迹、输入、滚动、视口、媒体、样式和文本选择等观察，并明确设置 `mousemove: true`。默认不会采集 Canvas 绘图指令、字体数据、网络请求、Console 日志、屏幕视频、图片像素或跨域 iframe 内部内容。输入值默认替换为 `*`；被屏蔽元素的子树不会序列化，但未屏蔽的页面文本和属性仍可能包含敏感信息。
 
 ### 2.2 SDK 包装结构
 
@@ -356,7 +354,6 @@ rrweb eventWithTime
   → ReportEnvelope.data[]
   → 服务端保存并按 replayOffset 排序
   → rrweb player 重放
->>>>>>> Stashed changes
 ```
 
 ## 3. 会话生命周期
@@ -468,7 +465,6 @@ interface ReplayEventReportData {
 }
 ```
 
-<<<<<<< Updated upstream
 `event`（rrweb 的 `eventWithTime`）大致为：
 
 ```ts
@@ -510,7 +506,6 @@ interface ReplayEventReportData {
 服务端或回放页应按 `replayId` 分组，并按事件时间排序。仓库内 server 提供 `GET /api/v1/replays` 列表和 `GET /api/v1/replays/:replayId?appId=...` 详情接口；详情返回 session 元数据及按 `replayOffset` 排序的事件。服务端会将片段标记为 `ready`、`incomplete` 或 `unplayable`，并限制每个 replay 最多 1000 个事件、30 分钟和 5 MiB。
 
 platform 侧用 `rrweb-player`：把同一 `replayId` 下的 `event` 抽成数组交给播放器重放；若带有错误上的 `replayOffset`，再 `goto` 到出错时刻。完整筛选参数、响应结构和限制见 [Server 服务端文档](server.md)。
-=======
 `isCheckout` 保留 rrweb 的 checkout 标记。服务端或回放页应按 `replayId` 分组，并按事件时间排序后交给 rrweb player。仓库内 server 提供 `GET /api/v1/replays` 列表和 `GET /api/v1/replays/:replayId?appId=...` 详情接口；详情返回 session 元数据及按 `replayOffset` 排序的事件。服务端会将片段标记为 `ready`、`incomplete` 或 `unplayable`，并限制每个 replay 最多 1000 个事件、30 分钟和 5 MiB。完整筛选参数、响应结构和限制见 [Server 服务端文档](server.md)。
 
 ## 6. 回放实现
@@ -588,4 +583,3 @@ rrweb.record()
   → rrweb-player
   → 内部 @rrweb/replay Replayer 重建并播放页面
 ```
->>>>>>> Stashed changes

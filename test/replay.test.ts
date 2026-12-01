@@ -56,7 +56,7 @@ describe("observeReplay", () => {
                 blockSelector: "[data-monitor-mask]",
                 sampling: {
                     mouseInteraction: true,
-                    mousemove: false,
+                    mousemove: true,
                 },
             }),
         );
