@@ -492,7 +492,7 @@ function startReplaySession(): void {
         blockSelector: replayOptions.blockSelector ?? "[data-monitor-mask]",
         sampling: {
             mouseInteraction: true,
-            mousemove: false,
+            mousemove: true,
         },
     };
 
