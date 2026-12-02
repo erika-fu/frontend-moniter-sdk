@@ -8,7 +8,7 @@
 浏览器事件 / Performance API / rrweb / 框架错误
   -> 各观察器转换为可序列化的领域数据
   -> dispatchReport(data, onReport)              普通报告
-     或 dispatchReportBatch(data[], onReport)    Replay 相关事件组
+     或 dispatchReplayBatch(data[], onReport)    Replay 相关事件组（持久化回放块，见 §8）
        ├─ 网络出口：缓存 -> flush -> report(batch) -> 上报信封（Envelope）
        │                                      ├─ Image（显式配置）
        │                                      ├─ sendBeacon（默认优先）
@@ -49,7 +49,7 @@ dispatchReport(reportData, onReport);
 
 原始 DOM、`Window`、`Document`、`Event` 等宿主对象通常还包含大量无关字段、动态状态和循环引用。直接入队会增加内存与传输体积，可能使 `JSON.stringify()` 失败；失败记录会留在共享队列中，并阻塞后续 Behavior、Performance、Error 等报告。因此转换既是数据建模边界，也是上报链路的稳定性要求。
 
-Replay 使用 `dispatchReportBatch(data[])`。它把同一回放片段的相关事件直接加入队列并立即 flush，不受普通 `batchSize` 拆分；单次数据过大时按约 512 KiB 分块。每条 Replay 事件仍会分别通知全局订阅者和 `onReport`。
+Replay 使用 `dispatchReplayBatch(data[])`。它不经过共享队列和普通 `batchSize`：事件按 `replayId` 累积为**回放块（chunk）**，每个块是一条带稳定 `id` 的不可变 Outbox 记录，由前台 `fetch` 逐块投递并逐块等待确认；单个块按约 512 KiB 封口。每条 Replay 事件仍会分别通知全局订阅者和 `onReport`，与投递结果无关。详见 §8。
 
 ## 3. 缓存、批量与触发时机
 
@@ -88,10 +88,11 @@ lazyReportBatch(data)
 
 - 页面触发 `pagehide`；
 - `document.visibilityState` 变为 `hidden`；
-- 业务主动调用 `flushReportQueue()`；
-- Replay 调用 `dispatchReportBatch()`。
+- 业务主动调用 `flushReportQueue()`。
 
-### `flushReportQueue()` 与 `dispatchReportBatch()`
+Replay 不再使用这个共享队列（见 §8）。
+
+### `flushReportQueue()` 与 `dispatchReplayBatch()`
 
 `flushReportQueue()` 不接收新数据，只要求立即发送共享队列中已经存在的数据，即使数量尚未达到 `batchSize`。它返回 `boolean`：`true` 表示传输已被接受或安排；队列为空或同步阶段未能发送时返回 `false`。
 
@@ -105,21 +106,19 @@ flushReportQueue();
 
 它没有挂到默认导出的 `monitor` 对象上，因此不能写成 `monitor.flushReportQueue()`。
 
-`dispatchReportBatch(data[], onReport?)` 则会接收一组**新数据**，把它们加入共享队列并立即 flush，同时把每条数据分别通知全局订阅者和当前 `onReport`。它主要供 Replay 内部使用，使同一回放片段不被普通 `batchSize` 拆散；批次过大时会按约 512 KiB 分块。
+`dispatchReplayBatch(data[], onReport?, { seal? })` 则会接收一组**新的 Replay 数据**，按 `replayId` 累积到回放块并（默认）立即封口为持久 Outbox 记录，同时把每条数据分别通知全局订阅者和当前 `onReport`。它只供 Replay 内部使用，使同一回放片段不被普通 `batchSize` 拆散；`seal: false` 用于错误后逐条事件，它们合并到同一个块，约 1 秒后、达到约 512 KiB、页面隐藏或 `sealReplayChunks()` 时封口。
 
-`dispatchReportBatch()` 虽然从 `src/report.ts` 导出，但没有从包根 `src/index.ts` 重新导出。包的 `exports` 也不开放内部路径，因此它是 SDK 内部能力，不是业务侧公共 API。
+`dispatchReplayBatch()` 和 `sealReplayChunks()` 虽然从 `src/report.ts` 导出，但没有从包根 `src/index.ts` 重新导出。包的 `exports` 也不开放内部路径，因此它们是 SDK 内部能力，不是业务侧公共 API。
 
-二者最终都会调用内部的 `flushQueue()`：
+二者走不同的出口：
 
 ```text
 flushReportQueue()
-  -> 发送队列中已有的数据
+  -> 发送队列中已有的数据 -> flushQueue() -> Outbox 记录 -> 前台 fetch
 
-dispatchReportBatch(newItems)
-  -> 新数据入队 -> 立即发送 -> 逐条通知本地消费者
-
-两者
-  -> flushQueue() -> report(batch) -> Envelope -> 具体传输
+dispatchReplayBatch(newItems)
+  -> 回放块（稳定 id + replayChunk 元数据）-> Outbox 记录 -> 前台 fetch
+  -> 逐条通知本地消费者
 ```
 
 缓存只存在于当前页面的内存中，没有定时重试。同步发送失败时，数据会在当前页面存活期间保留，等待后续入队或显式 flush 再次触发；如果页面已经关闭且浏览器未完成发送，这些数据不会跨页面持久化。
@@ -328,11 +327,11 @@ dispatchReport(data, onReport)
    └─ invokeSafely(onReport)               // 当前观察器回调
 
 Replay 采集
-└─ dispatchReportBatch(data[], onReport)
+└─ dispatchReplayBatch(data[], onReport, { seal })
    ├─ installLifecycleFlush()
-   ├─ serializedBytes(item)                // 按约 512 KiB 控制分块
-   ├─ addCache(item)
-   ├─ flushQueue()                         // 不等待普通 batchSize
+   ├─ serializedBytes(item)                // 按约 512 KiB 封口
+   ├─ sealReplayStage(replayId)            // 稳定 id 的不可变 Outbox 记录
+   │  └─ 前台 fetch 逐块投递，仅 acceptedIds 确认后删除
    ├─ notifyReportListeners(item)
    └─ invokeSafely(onReport)
 
@@ -381,7 +380,8 @@ Replay 采集
 **统一分发与本地通知**
 
 - `dispatchReport(data, onReport?)`：普通报告的总入口，将数据分别交给网络队列、全局订阅和当前回调。
-- `dispatchReportBatch(data[], onReport?)`：相关事件组的入口，主要供 Replay 使用，立即入队并 flush。
+- `dispatchReplayBatch(data[], onReport?, options?)`：Replay 事件组的入口，封口为持久回放块并触发前台投递。
+- `sealReplayChunks({ replayId?, deliver? })`：封口尚未封口的回放块；片段结束、页面隐藏时调用。
 - `subscribe(listener)`：包根公共 API，用于注册全局本地监听器并返回取消函数。
 - `subscribeReports(listener)`：`report.ts` 中实现订阅注册的内部函数。
 - `notifyReportListeners(data)`：逐个通知全局订阅者，并通过 `invokeSafely()` 隔离异常。
@@ -397,7 +397,7 @@ Replay 采集
 - `flushQueue()`：读取队列、调用 `report(batch)`，并根据返回值决定清空还是保留。
 - `clearReportQueue()`：直接清空待发送队列；当前未从包根导出。
 - `installLifecycleFlush()`：只为当前 `Window` 安装一次 `pagehide`、`visibilitychange`、`online`、`pageshow` 触发器；隐藏/离开时只做不超过 48 KiB 的尽力交接，恢复前台/联网时重试 Outbox。
-- `serializedBytes(value)`：估算 Replay 单条数据的序列化字节数，辅助控制分块。
+- `serializedBytes(value)`：估算 Replay 单条数据的序列化字节数，辅助控制回放块大小。
 
 **Envelope**
 
@@ -421,7 +421,7 @@ Replay 采集
 | `init`、`subscribe`、各观察器 | 是 | 普通业务接入 |
 | `setConfig`、`lazyReportBatch`、`flushReportQueue`、`report` | 是，命名导出 | 有明确自定义上报需求的高级调用方 |
 | `isSupportSendBeacon`、`beaconRequest`、`xhrRequest`、`imgRequest` | 是，命名导出 | 自定义传输或兼容性处理 |
-| `dispatchReport`、`dispatchReportBatch`、`notifyReportListeners` | 否 | SDK 内部采集模块 |
+| `dispatchReport`、`dispatchReplayBatch`、`sealReplayChunks`、`notifyReportListeners` | 否 | SDK 内部采集模块 |
 | `flushQueue`、`installLifecycleFlush`、`createEnvelope`、`schedule` | 否 | `report.ts` 内部 |
 | `addCache`、`getCache`、`clearCache` | 否 | `cache.ts` 内部 |
 
@@ -473,7 +473,7 @@ Replay 采集
 
 ### 浏览器交接 ≠ 采集端持久化
 
-`sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。普通 Behavior / Performance / Error 批次现已先写入 IndexedDB Outbox，再用前台 `fetch` 投递，仅在收到 `acceptedIds` 命名该 `id` 的确认后删除；Image 模式与 Replay 仍走尽力而为的旧传输。耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
+`sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。普通 Behavior / Performance / Error 批次现已先写入 IndexedDB Outbox，再用前台 `fetch` 投递，仅在收到 `acceptedIds` 命名该 `id` 的确认后删除；Replay 同样先写入 Outbox，作为独立确认的回放块（见下文“Replay 回放块”）；仅 Image 模式仍走尽力而为的旧传输，且不上传 Replay。耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
 
 ### 自动重试与生命周期交接
 
@@ -488,10 +488,30 @@ SDK 对待投递的普通报告 Outbox 记录自动、透明地重试，无需�
 
 - 可重试失败（网络错误、超时、`408`、`429`、`5xx`、缺失/不匹配的确认）使用有界指数退避并加抖动：第 *n* 次延迟在 `[ceil/2, ceil]` 内，`ceil = min(5 分钟, 1 秒 × 2^(n-1))`。服务端给出 `Retry-After`（秒或 HTTP 日期）时按其执行，最长 1 小时、最短 1 秒。
 - 永久拒绝（其他 `4xx`，以及没有确认能力的 `2xx` 旧接口）不再重试：记录标记为 `rejected` 并保留以便诊断，同时计入 `getDeliveryHealth().permanentRejections`。
-- `visibilitychange` → `hidden` 与 `pagehide` 只从待投递记录中按时间顺序挑选总计 **≤ 48 KiB** 的载荷，优先用 `fetch(..., { keepalive: true })`，不支持时用 `sendBeacon`。Beacon 返回 `true` 或 keepalive 已发出**都不会**删除记录；只有页面仍存活时收到有效 `acceptedIds` 确认才删除，否则下次前台重试。超出预算的记录和大型 Replay 留在 Outbox 等待前台投递。
+- `visibilitychange` → `hidden` 与 `pagehide` 只从待投递记录中按时间顺序挑选总计 **≤ 48 KiB** 的载荷，优先用 `fetch(..., { keepalive: true })`，不支持时用 `sendBeacon`。Beacon 返回 `true` 或 keepalive 已发出**都不会**删除记录；只有页面仍存活时收到有效 `acceptedIds` 确认才删除，否则下次前台重试。超出预算的记录以及**所有** Replay 回放块（无论大小）都不会被挑选，留在 Outbox 等待前台投递。
 - IndexedDB 不可用或写入失败时，SDK 退化为**有界内存**尽力而为通道（最多 20 条 / 1 MiB，超出丢弃最旧并计数），并通过 `degraded: true` 明示不再具备耐久性。
 
 `getDeliveryHealth()` 返回：`pendingRecords`、`pendingBytes`、`rejectedRecords`、`retryCount`、`lastAckLatencyMs`、`permanentRejections`、`lastRejection`、`persistenceFailures`、`degraded`、`memoryFallbackRecords`、`droppedMemoryRecords`。
+
+### Replay 回放块
+
+Replay 以**持久、独立确认的回放块**上传，保留原有的错误前窗口、错误后继续录制、`replayId`、`sessionId` 和 `replayOffset` 语义。
+
+- 每个块是一个普通版本化 Envelope，`id` 为稳定的 `replay-chunk-<replayId>-<index>`，并带 `replayChunk: { replayId, sessionId?, index }`（`index` 为该回放内从 0 开始的块序号，范围 0–4095）。块在发送前先写入 IndexedDB Outbox（`kind: "replay-chunk"`），内容在每次重试时逐字节不变，只有 `acceptedIds` 命名该 `id` 的确认才允许删除。
+- Replay 块**只**走前台 `fetch`：生命周期（`hidden`/`pagehide`）交接不会挑选它们，无论大小；此时只会把尚未封口的块持久化。重新加载页面或网络恢复（`init()`、`online`、重新可见、退避到期）后继续上传未确认的块，原始标识与错误偏移不变。
+- 服务端对重复块返回 `202` 与同一 `id`，且不产生重复事件；乱序到达的块按 `replayOffset`、`replayChunk.index`、块内位置排序，而非到达顺序。已存储 Envelope 的重复提交不会再按会话上限校验，因此不会被误判为 `413`。
+- 超大块（超过请求体上限）或超过回放会话事件数/时长/体积上限，返回 `413`（`request_too_large` / `replay_limit_exceeded`）；SDK 将该块标记为永久拒绝，不再重试，并计入 `getDeliveryHealth().permanentRejections`。
+- Image 模式不上传 Replay（无法读取确认，也不适合大载荷）。
+
+`GET /api/v1/replays` 与 `GET /api/v1/replays/:replayId` 的 `session` 新增 `chunkCount` 与 `missingChunks`，并按下表给出 `status`（现有字段与播放器输入保持兼容）：
+
+| `status` | 含义 |
+| --- | --- |
+| `ready` | 已存储 Full Snapshot，且已收到的块序号 0..最大值之间没有缺口（未携带块元数据的旧上报只要求 Full Snapshot，`chunkCount` 为 0） |
+| `incomplete` | 缺少 Full Snapshot，或 `missingChunks` 非空（后续块到达后自动变为 `ready`） |
+| `unplayable` | 已存储事件无法解码 |
+
+`missingChunks` 只能发现低于已收到最大序号的缺口；尾部的块如果从未到达（例如页面在继续录制期间被关闭），回放仍按已收到的部分标记为 `ready`。
 
 ## 9. 最小配置
 
@@ -625,7 +645,7 @@ Browser handoff is not collector persistence:
 - XHR success only means the asynchronous send was scheduled.
 - Only a versioned collector acknowledgement naming an envelope id permits durable Outbox deletion of that id.
 
-Normal Behavior, Performance, and Error batches are now persisted to an IndexedDB Outbox before foreground `fetch` delivery, and are deleted only after an acknowledgement whose `acceptedIds` names the envelope `id`. Image mode and Replay still use the legacy best-effort transport. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
+Normal Behavior, Performance, and Error batches are now persisted to an IndexedDB Outbox before foreground `fetch` delivery, and are deleted only after an acknowledgement whose `acceptedIds` names the envelope `id`. Replay is persisted to the same Outbox as independently acknowledged chunks (see §8). Only Image mode still uses the legacy best-effort transport, and it does not upload Replay. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
 
 ### Automatic retries and lifecycle handoff
 
@@ -640,7 +660,7 @@ Pending normal-report Outbox records are retried transparently:
 
 - Retryable failures (network error, timeout, `408`, `429`, `5xx`, a missing or non-matching acknowledgement) use bounded exponential backoff with jitter: attempt *n* waits a uniform delay in `[ceil/2, ceil]` where `ceil = min(5 min, 1 s × 2^(n-1))`. A server `Retry-After` (seconds or HTTP date) is used as given, clamped to 1 s – 1 h.
 - Permanent rejections (other `4xx`, and a `2xx` from a legacy endpoint that cannot acknowledge) are not retried. The record is marked `rejected`, kept for diagnostics, and counted in `getDeliveryHealth().permanentRejections`.
-- `visibilitychange` to `hidden` and `pagehide` select pending records oldest-first within a combined **48 KiB** budget and hand them to `fetch(..., { keepalive: true })`, or `sendBeacon` when `fetch` is unavailable. Beacon acceptance or a started keepalive request never deletes a record; only a valid `acceptedIds` acknowledgement observed while the page is still alive does. Records over budget, and Replay data, wait for foreground delivery.
+- `visibilitychange` to `hidden` and `pagehide` select pending records oldest-first within a combined **48 KiB** budget and hand them to `fetch(..., { keepalive: true })`, or `sendBeacon` when `fetch` is unavailable. Beacon acceptance or a started keepalive request never deletes a record; only a valid `acceptedIds` acknowledgement observed while the page is still alive does. Records over budget, and **all** Replay chunks regardless of size, are never selected and wait for foreground delivery.
 - When IndexedDB is unavailable or a write fails, the SDK falls back to a **bounded in-memory** best-effort lane (20 records / 1 MiB; the oldest is dropped and counted) and reports `degraded: true` rather than claiming durability.
 
 `getDeliveryHealth()` returns `pendingRecords`, `pendingBytes`, `rejectedRecords`, `retryCount`, `lastAckLatencyMs`, `permanentRejections`, `lastRejection`, `persistenceFailures`, `degraded`, `memoryFallbackRecords`, and `droppedMemoryRecords`.
@@ -677,9 +697,29 @@ Duplicate resubmission of an already stored `id` still returns `202` with that i
 
 Replay uses an additional rrweb buffer before entering the shared reporting queue. It normally retains a bounded pre-error window; when an error occurs, the SDK emits the error with Replay identifiers, flushes the relevant pre-error events, and continues collecting the configured post-error window.
 
-Replay batches bypass ordinary `batchSize` so a coherent replay segment is not split by the general count threshold. Large batches are divided at approximately 512 KiB of serialized item data. Because Replay ultimately uses the shared report queue, a Replay-triggered flush may include ordinary reports already waiting there.
+Replay bypasses the shared report queue and ordinary `batchSize` so a coherent replay segment is not split by the general count threshold. `dispatchReplayBatch()` accumulates events per `replayId` into a **chunk**, sealed when the caller asks (the pre-error segment and the end of the replay), after about 512 KiB of serialized item data, after about one second for post-error events, or when the page hides. Each notification to `subscribe()` and `onReport` still happens per event, independent of delivery.
 
-Replay events still held only in the pre-error buffer are not uploaded merely because the page is hidden or unloaded. Large Replay payloads must not use Beacon/keepalive; see [Replay](replay.md) for lifecycle, privacy controls, and limits.
+### Replay chunks
+
+Replay uploads as persistent, independently acknowledged chunks that keep the existing pre-error window, post-error continuation, `replayId`, `sessionId`, and `replayOffset` semantics.
+
+- A chunk is an ordinary versioned envelope whose `id` is the stable `replay-chunk-<replayId>-<index>` and which carries `replayChunk: { replayId, sessionId?, index }` (`index` is the 0-based chunk number within the replay, 0–4095). It is written to the IndexedDB Outbox (`kind: "replay-chunk"`) before any request, is resent byte-for-byte, and is deleted only by an acknowledgement whose `acceptedIds` names its `id`.
+- Replay chunks use **foreground `fetch` only**. Lifecycle (`hidden`/`pagehide`) handoff never selects them, whatever their size; at that point open chunks are only persisted. After a reload or recovered connectivity (`init()`, `online`, becoming visible, backoff expiry) unacknowledged chunks resume with their original identifiers and error offsets.
+- A duplicate chunk is re-acknowledged with the same `id` and creates no duplicate events. Out-of-order chunks are ordered by `replayOffset`, then `replayChunk.index`, then position inside the chunk, never by arrival. A duplicate of an already stored envelope is not re-validated against the replay session limits, so it is never misreported as `413`.
+- An oversize request body, or a chunk that pushes the replay past its event, duration, or byte limit, returns `413` (`request_too_large` / `replay_limit_exceeded`). The SDK marks that chunk permanently rejected, does not retry it, and counts it in `getDeliveryHealth().permanentRejections`.
+- Image mode does not upload Replay, because it cannot read an acknowledgement and is unsuited to large payloads.
+
+The `session` objects in `GET /api/v1/replays` and `GET /api/v1/replays/:replayId` gain `chunkCount` and `missingChunks`, and `status` is derived as follows (existing fields and player inputs are unchanged):
+
+| `status` | Meaning |
+| --- | --- |
+| `ready` | A Full Snapshot is stored and received chunk indexes have no gap between 0 and the highest one (legacy reports without chunk metadata only need the Full Snapshot and report `chunkCount: 0`) |
+| `incomplete` | The Full Snapshot is missing, or `missingChunks` is not empty; it becomes `ready` when the missing chunks arrive |
+| `unplayable` | Stored events cannot be decoded |
+
+`missingChunks` only reveals gaps below the highest received index. If trailing chunks never arrive (for example the page closed during post-error recording), the replay stays `ready` for what was received.
+
+Replay events still held only in the pre-error buffer are not uploaded merely because the page is hidden or unloaded. See [Replay](replay.md) for lifecycle, privacy controls, and limits.
 
 ## 9. Server ingestion
 

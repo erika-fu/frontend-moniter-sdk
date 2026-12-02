@@ -7,7 +7,6 @@ import {
 import {
   clearReportQueue,
   dispatchReport,
-  dispatchReportBatch,
   flushReportQueue,
   flushReportQueueAsync,
   getReportConfig,
@@ -191,21 +190,6 @@ describe("reporting", () => {
     const requestUrl = new URL(images[0]!.src, "https://example.com");
     expect(JSON.parse(requestUrl.searchParams.get("data") ?? "").data).toEqual([
       { sequence: 1 },
-    ]);
-  });
-
-  it("sends a replay batch together even when ordinary batchSize is one", () => {
-    const sendBeacon = vi.fn<(url: string, data: string) => boolean>(() => true);
-    stubWindow({ navigator: { sendBeacon } });
-    setConfig({ url: "/monitor", batchSize: 1 });
-
-    dispatchReportBatch([{ type: "replay", replayOffset: 1 }, { type: "replay", replayOffset: 2 }]);
-
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
-    const request = sendBeacon.mock.calls[0];
-    expect(JSON.parse(String(request?.[1])).data).toEqual([
-      { type: "replay", replayOffset: 1 },
-      { type: "replay", replayOffset: 2 },
     ]);
   });
 

@@ -264,6 +264,11 @@ export function handoffPendingForLifecycle(
     let remaining = LIFECYCLE_BUDGET_BYTES - keepaliveInFlightBytes;
 
     for (const record of pendingSnapshot()) {
+        // Replay data is large and must never use Beacon/keepalive; it waits
+        // for foreground HTTP delivery regardless of its encoded size.
+        if (record.kind === "replay-chunk") {
+            continue;
+        }
         if (
             handoffInFlight.has(record.id) ||
             (record.serverHoldUntil !== undefined && now < record.serverHoldUntil)

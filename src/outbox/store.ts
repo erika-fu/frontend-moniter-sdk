@@ -10,6 +10,12 @@ export interface OutboxRecord {
     /** Immutable encoded envelope; resent byte-for-byte on every attempt. */
     encodedBody: string;
     createdAt: number;
+    /**
+     * `replay-chunk` records carry Replay data. They are only ever delivered by
+     * foreground HTTP and are never selected for Beacon/keepalive handoff.
+     * Absent means an ordinary report.
+     */
+    kind?: "report" | "replay-chunk" | undefined;
     /** Retryable delivery failures so far; absent means never attempted. */
     attempts?: number | undefined;
     /** Earliest time (epoch ms) the scheduler may retry this record. */

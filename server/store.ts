@@ -104,7 +104,16 @@ export interface ReplaySession {
     duration: number;
     eventCount: number;
     errorCount: number;
+    /**
+     * `ready`: Full Snapshot stored and no chunk gaps; `incomplete`: snapshot
+     * or an acknowledged-sequence chunk is still missing; `unplayable`: stored
+     * events cannot be decoded.
+     */
     status: "ready" | "incomplete" | "unplayable";
+    /** Distinct chunks received; 0 for reports uploaded without chunk metadata. */
+    chunkCount: number;
+    /** Chunk indexes below the highest received index that have not arrived. */
+    missingChunks: number[];
 }
 
 export interface ReplayEvent {
@@ -147,7 +156,47 @@ interface EnvelopeRecord {
     userId?: string;
     user?: { id?: string };
     environment?: { url?: string };
+    replayChunk?: unknown;
     data: unknown[];
+}
+
+export interface ReplayChunkMeta {
+    replayId: string;
+    index: number;
+}
+
+/** Bounds the missing-chunk bookkeeping a single replay can demand. */
+export const MAX_REPLAY_CHUNK_INDEX = 4095;
+
+/** Parse `replayChunk` envelope metadata; undefined when absent or malformed. */
+export function replayChunkMeta(value: unknown): ReplayChunkMeta | undefined {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return undefined;
+    }
+    const { replayId, index } = value as Record<string, unknown>;
+    if (
+        typeof replayId !== "string" ||
+        replayId.trim() === "" ||
+        typeof index !== "number" ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index > MAX_REPLAY_CHUNK_INDEX
+    ) {
+        return undefined;
+    }
+    return { replayId, index };
+}
+
+/** Indexes in `0..max` that are absent from the sorted, distinct `received`. */
+function missingChunkIndexes(received: number[]): number[] {
+    if (received.length === 0) return [];
+    const have = new Set(received);
+    const highest = received[received.length - 1] as number;
+    const missing: number[] = [];
+    for (let index = 0; index < highest; index += 1) {
+        if (!have.has(index)) missing.push(index);
+    }
+    return missing;
 }
 
 function json(value: unknown): string {
@@ -381,9 +430,19 @@ export class SQLiteReportStore {
                 replay_offset REAL NOT NULL,
                 event_json TEXT NOT NULL,
                 is_checkout INTEGER NOT NULL DEFAULT 0,
+                chunk_index INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0,
                 UNIQUE (app_id, replay_id, timestamp, replay_offset, event_json),
                 FOREIGN KEY (app_id, replay_id)
                     REFERENCES replay_sessions(app_id, replay_id)
+            );
+            CREATE TABLE IF NOT EXISTS replay_chunks (
+                app_id TEXT NOT NULL,
+                replay_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                envelope_id TEXT NOT NULL,
+                event_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (app_id, replay_id, chunk_index)
             );
             CREATE INDEX IF NOT EXISTS replay_sessions_app_time
                 ON replay_sessions(app_id, last_seen DESC, replay_id ASC);
@@ -397,10 +456,29 @@ export class SQLiteReportStore {
         } catch {
             // Existing databases already have the column.
         }
+        for (const column of ["chunk_index", "position"]) {
+            try {
+                this.database.exec(
+                    `ALTER TABLE replay_events ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`,
+                );
+            } catch {
+                // New or already migrated databases have the column.
+            }
+        }
+    }
+
+    private hasEnvelope(envelopeId: unknown): boolean {
+        if (typeof envelopeId !== "string" || envelopeId === "") return false;
+        return this.database.prepare(
+            "SELECT 1 FROM envelopes WHERE envelope_id = ?",
+        ).get(envelopeId) !== undefined;
     }
 
     validateReplayReport(report: unknown): string | undefined {
         const envelope = asRecord(report);
+        // A duplicate of a stored envelope adds nothing; it must be re-acknowledged
+        // rather than rejected against the limits its first delivery already used.
+        if (this.hasEnvelope(envelope.id)) return undefined;
         const events = Array.isArray(envelope.data) ? envelope.data : [];
         const grouped = new Map<string, ReturnType<typeof replayData>[]>();
         for (const item of events) {
@@ -484,7 +562,23 @@ export class SQLiteReportStore {
                  page_url, type, sub_type, data_json, raw_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
+            const chunk = replayChunkMeta(envelope.replayChunk);
+            if (chunk) {
+                this.database.prepare(`
+                    INSERT OR IGNORE INTO replay_chunks
+                    (app_id, replay_id, chunk_index, envelope_id, event_count)
+                    VALUES (?, ?, ?, ?, ?)
+                `).run(
+                    appId,
+                    chunk.replayId,
+                    chunk.index,
+                    envelopeId,
+                    events.length,
+                );
+            }
+            let position = -1;
             for (const data of events) {
+                position += 1;
                 const item = asRecord(data);
                 const eventResult = insertEvent.run(
                     envelopeId,
@@ -519,8 +613,9 @@ export class SQLiteReportStore {
                     );
                     const replayEvent = this.database.prepare(`
                         INSERT OR IGNORE INTO replay_events
-                        (app_id, replay_id, timestamp, replay_offset, event_json, is_checkout)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (app_id, replay_id, timestamp, replay_offset, event_json, is_checkout,
+                         chunk_index, position)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     `).run(
                         appId,
                         replay.replayId,
@@ -528,6 +623,8 @@ export class SQLiteReportStore {
                         replay.replayOffset,
                         json(replay.event),
                         replay.isCheckout ? 1 : 0,
+                        chunk?.replayId === replay.replayId ? chunk.index : 0,
+                        position,
                     );
                     if (replayEvent.changes > 0) {
                         this.database.prepare(`
@@ -792,6 +889,15 @@ export class SQLiteReportStore {
         ).run(status, fingerprint).changes > 0;
     }
 
+    private replayChunkIndexes(appId: string, replayId: string): number[] {
+        return (this.database.prepare(`
+            SELECT chunk_index AS chunkIndex FROM replay_chunks
+            WHERE app_id = ? AND replay_id = ?
+            ORDER BY chunk_index ASC
+        `).all(appId, replayId) as Array<{ chunkIndex: number }>)
+            .map((row) => Number(row.chunkIndex));
+    }
+
     queryReplays(query: ReplayQuery): ReplayListResult {
         const conditions = ["1 = 1"];
         const parameters: Array<string | number> = [];
@@ -825,27 +931,39 @@ export class SQLiteReportStore {
                 user_id AS userId, page_url AS pageUrl,
                 started_at AS startedAt, last_seen AS lastSeen,
                 duration, event_count AS eventCount, error_count AS errorCount,
-                CASE WHEN has_snapshot = 1 THEN 'ready' ELSE 'incomplete' END AS status
+                has_snapshot AS hasSnapshot
             FROM replay_sessions
             WHERE ${where}
             ORDER BY last_seen DESC, replay_id ASC
             LIMIT ? OFFSET ?
         `).all(...parameters, query.pageSize, (query.page - 1) * query.pageSize) as Array<Record<string, unknown>>;
         return {
-            items: rows.map((row) => ({
-                appId: String(row.appId),
-                projectName: String(row.projectName),
-                replayId: String(row.replayId),
-                sessionId: String(row.sessionId),
-                userId: String(row.userId),
-                pageUrl: String(row.pageUrl),
-                startedAt: Number(row.startedAt),
-                lastSeen: Number(row.lastSeen),
-                duration: Number(row.duration),
-                eventCount: Number(row.eventCount),
-                errorCount: Number(row.errorCount),
-                status: row.status as ReplaySession["status"],
-            })),
+            items: rows.map((row) => {
+                const chunks = this.replayChunkIndexes(
+                    String(row.appId),
+                    String(row.replayId),
+                );
+                const missingChunks = missingChunkIndexes(chunks);
+                return {
+                    appId: String(row.appId),
+                    projectName: String(row.projectName),
+                    replayId: String(row.replayId),
+                    sessionId: String(row.sessionId),
+                    userId: String(row.userId),
+                    pageUrl: String(row.pageUrl),
+                    startedAt: Number(row.startedAt),
+                    lastSeen: Number(row.lastSeen),
+                    duration: Number(row.duration),
+                    eventCount: Number(row.eventCount),
+                    errorCount: Number(row.errorCount),
+                    status: Number(row.hasSnapshot) === 1 &&
+                        missingChunks.length === 0
+                        ? "ready" as const
+                        : "incomplete" as const,
+                    chunkCount: chunks.length,
+                    missingChunks,
+                };
+            }),
             total,
             page: query.page,
             pageSize: query.pageSize,
@@ -868,7 +986,7 @@ export class SQLiteReportStore {
                 event_json AS event, is_checkout AS isCheckout
             FROM replay_events
             WHERE app_id = ? AND replay_id = ?
-            ORDER BY replay_offset ASC, id ASC
+            ORDER BY replay_offset ASC, chunk_index ASC, position ASC, id ASC
         `).all(session.appId, replayId) as Array<Record<string, unknown>>;
         try {
             return {
@@ -1128,6 +1246,9 @@ export class SQLiteReportStore {
                 this.database.prepare(
                     "DELETE FROM replay_events WHERE app_id = ? AND replay_id = ?",
                 ).run(row.appId, row.replayId);
+                this.database.prepare(
+                    "DELETE FROM replay_chunks WHERE app_id = ? AND replay_id = ?",
+                ).run(row.appId, row.replayId);
             }
             const replayResult = this.database.prepare(
                 "DELETE FROM replay_sessions WHERE last_seen < ?",
@@ -1167,6 +1288,7 @@ export class SQLiteReportStore {
                 "DELETE FROM envelopes",
             ).run();
             this.database.prepare("DELETE FROM replay_events").run();
+            this.database.prepare("DELETE FROM replay_chunks").run();
             const replayResult = this.database.prepare(
                 "DELETE FROM replay_sessions",
             ).run();

@@ -10,6 +10,7 @@ import { resolveErrorStack, type StackResolutionOptions } from "./errorStack.js"
 import { isParseableSourceMap } from "./sourceMaps.js";
 import {
     DEFAULT_RETENTION_DAYS,
+    replayChunkMeta,
     SQLiteReportStore,
     type SourceMapUpload,
 } from "./store.js";
@@ -426,6 +427,15 @@ function normalizeReport(
         if (error) {
             return { report: payload, error };
         }
+    }
+    if (
+        payload.replayChunk !== undefined &&
+        replayChunkMeta(payload.replayChunk) === undefined
+    ) {
+        return {
+            report: payload,
+            error: "replayChunk must include a replayId string and an integer index from 0 to 4095.",
+        };
     }
 
     // Keep the legacy shape intact for existing SDK clients and consumers.

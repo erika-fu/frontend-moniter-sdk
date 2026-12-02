@@ -3,7 +3,7 @@ import {
     type eventWithTime,
     type recordOptions,
 } from "rrweb";
-import { dispatchReportBatch } from "../report.js";
+import { dispatchReplayBatch, sealReplayChunks } from "../report.js";
 
 const DEFAULT_MAX_REPLAY_EVENTS = 1000;
 const DEFAULT_PRE_ERROR_DURATION = 60_000;
@@ -252,21 +252,32 @@ function trackEmitted(events: BufferedReplayEvent[]): void {
     }
 }
 
+/**
+ * 把事件作为回放块交给持久化 Outbox。`seal: false` 用于后续逐条事件，
+ * 让它们在同一个回放块里合并，而不是每条事件一个请求。
+ */
 function dispatchEvents(
     currentSession: ReplaySession,
     events: BufferedReplayEvent[],
+    seal = true,
 ): void {
     const uniqueEvents = uniqueSortedEvents(events);
     if (uniqueEvents.length === 0) {
         return;
     }
     trackEmitted(uniqueEvents);
-    dispatchReportBatch(
+    dispatchReplayBatch(
         uniqueEvents.map((bufferedEvent) =>
             createReplayReport(currentSession, bufferedEvent),
         ),
         reportHandler,
+        { seal },
     );
+}
+
+/** 该回放片段已结束：封存尚未封口的回放块。 */
+function finishReplayUpload(replayId: string): void {
+    sealReplayChunks({ replayId });
 }
 
 function hasExceededReplayBudget(): boolean {
@@ -295,6 +306,7 @@ function endContinuation(sessionId: string, replayId: string): void {
         dispatchEvents(session, pendingTailEvents);
         pendingTailEvents = [];
     }
+    finishReplayUpload(replayId);
     rotateSession();
 }
 
@@ -360,6 +372,7 @@ function flushFullSegmentAndRotate(
     events.push(...(frozenPreErrorEvents ?? buffer));
     events.push(...pendingTailEvents);
     dispatchEvents(session, events);
+    finishReplayUpload(replayId);
     rotateSession();
 }
 
@@ -429,7 +442,7 @@ function emitPostErrorEvent(
         return;
     }
 
-    dispatchEvents(currentSession, [bufferedEvent]);
+    dispatchEvents(currentSession, [bufferedEvent], false);
     if (hasExceededReplayBudget()) {
         endContinuation(currentSession.sessionId, currentSession.replayId);
         return;
@@ -551,6 +564,9 @@ export function observeReplay(
  */
 export function stopObserveReplay(): void {
     clearContinuationTimers();
+    if (session) {
+        finishReplayUpload(session.replayId);
+    }
     stopRecording?.();
     stopRecording = undefined;
     session = undefined;

@@ -351,10 +351,13 @@ Replay 不是边录制边持续上传。正常录制期间，SDK 在浏览器内
 ```text
 rrweb eventWithTime
   → ReplayEventReportData
-  → ReportEnvelope.data[]
-  → 服务端保存并按 replayOffset 排序
+  → 回放块（ReportEnvelope，稳定 id + replayChunk 元数据，写入 IndexedDB Outbox）
+  → 前台 fetch 逐块投递，仅 acceptedIds 确认后删除
+  → 服务端保存并按 replayOffset、块序号排序
   → rrweb player 重放
 ```
+
+回放块只走前台 `fetch`，不会通过 Beacon/keepalive 交接；刷新页面或网络恢复后，未确认的块会以原始 `replayId` 与 `replayOffset` 继续上传。服务端用 `status`、`chunkCount`、`missingChunks` 区分完整可播放（`ready`）与缺少 Full Snapshot 或块（`incomplete`）。协议细节见 [reporting](reporting.md) §8“Replay 回放块”。
 
 ## 3. 会话生命周期
 
@@ -448,9 +451,9 @@ if (error.replayId && error.replayOffset !== undefined) {
 
 ### 上传的是什么
 
-上传的**不是视频文件**，而是一串 rrweb 事件（DOM 快照与增量变更）。平时只在内存缓冲；出错后（以及错误后继续录期间）再进入统一上报管道，仍走普通 `reportData` 信封（带 `projectName` / `appId` / `userId` 等）。
+上传的**不是视频文件**，而是一串 rrweb 事件（DOM 快照与增量变更）。平时只在内存缓冲；出错后（以及错误后继续录期间）再作为回放块进入持久 Outbox，仍走普通 `reportData` 信封（带 `projectName` / `appId` / `userId` 等，另有 `replayChunk` 元数据）。
 
-每个 rrweb 事件仍保留一条标准化数据记录，但同一个错误片段会由 SDK 聚合成一个受限上报批次；普通报告的 `batchSize` 不会拆散 replay 片段：
+每个 rrweb 事件仍保留一条标准化数据记录，但同一个错误片段会由 SDK 聚合成受限的回放块；普通报告的 `batchSize` 不会拆散 replay 片段：
 
 ```ts
 interface ReplayEventReportData {
@@ -503,7 +506,7 @@ interface ReplayEventReportData {
 
 ### 服务端与 platform 如何消费
 
-服务端或回放页应按 `replayId` 分组，并按事件时间排序。仓库内 server 提供 `GET /api/v1/replays` 列表和 `GET /api/v1/replays/:replayId?appId=...` 详情接口；详情返回 session 元数据及按 `replayOffset` 排序的事件。服务端会将片段标记为 `ready`、`incomplete` 或 `unplayable`，并限制每个 replay 最多 1000 个事件、30 分钟和 5 MiB。
+服务端或回放页应按 `replayId` 分组，并按事件时间排序。仓库内 server 提供 `GET /api/v1/replays` 列表和 `GET /api/v1/replays/:replayId?appId=...` 详情接口；详情返回 session 元数据及按 `replayOffset` 排序的事件。服务端会将片段标记为 `ready`、`incomplete` 或 `unplayable`（`incomplete` 表示缺少 Full Snapshot 或存在 `missingChunks`），并限制每个 replay 最多 1000 个事件、30 分钟和 5 MiB。重复或乱序的块不会产生重复事件，也不会打乱顺序。
 
 platform 侧用 `rrweb-player`：把同一 `replayId` 下的 `event` 抽成数组交给播放器重放；若带有错误上的 `replayOffset`，再 `goto` 到出错时刻。完整筛选参数、响应结构和限制见 [Server 服务端文档](server.md)。
 `isCheckout` 保留 rrweb 的 checkout 标记。服务端或回放页应按 `replayId` 分组，并按事件时间排序后交给 rrweb player。仓库内 server 提供 `GET /api/v1/replays` 列表和 `GET /api/v1/replays/:replayId?appId=...` 详情接口；详情返回 session 元数据及按 `replayOffset` 排序的事件。服务端会将片段标记为 `ready`、`incomplete` 或 `unplayable`，并限制每个 replay 最多 1000 个事件、30 分钟和 5 MiB。完整筛选参数、响应结构和限制见 [Server 服务端文档](server.md)。

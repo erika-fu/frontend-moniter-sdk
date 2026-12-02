@@ -45,7 +45,21 @@ export interface ReportEnvelope<T = unknown> {
         userAgent: string;
         language: string;
     };
+    /** Present on Replay uploads: which chunk of which replay this envelope is. */
+    replayChunk?: ReplayChunkMeta;
     data: T;
+}
+
+export interface ReplayChunkMeta {
+    replayId: string;
+    sessionId?: string;
+    /** 0-based position of this chunk within its replay. */
+    index: number;
+}
+
+interface EnvelopeOverrides {
+    id?: string;
+    replayChunk?: ReplayChunkMeta;
 }
 
 type ReportCallback<T> = (data: T) => void;
@@ -87,7 +101,10 @@ function getSessionId(): string {
 /**
  * 将采集数据包装为统一的上报载荷。
  */
-function createEnvelope<T>(data: T): ReportEnvelope<T> {
+function createEnvelope<T>(
+    data: T,
+    overrides: EnvelopeOverrides = {},
+): ReportEnvelope<T> {
     const browserWindow =
         typeof window === "undefined" ? undefined : window;
     const browserNavigator =
@@ -95,7 +112,7 @@ function createEnvelope<T>(data: T): ReportEnvelope<T> {
 
     return {
         protocolVersion: 1,
-        id: generateUniqueId(),
+        id: overrides.id ?? generateUniqueId(),
         projectName: config.projectName,
         appId: config.appId,
         sessionId: getSessionId(),
@@ -110,6 +127,7 @@ function createEnvelope<T>(data: T): ReportEnvelope<T> {
             userAgent: browserNavigator?.userAgent ?? "",
             language: browserNavigator?.language ?? "",
         },
+        ...(overrides.replayChunk ? { replayChunk: overrides.replayChunk } : {}),
         data,
     };
 }
@@ -164,10 +182,10 @@ export function dispatchReport<T>(
     }
 }
 
-/**
- * 将一组相关事件作为一个报告批次发送，避免 replay 片段被普通 batchSize 拆散。
- */
+/** Serialized item bytes after which an open Replay chunk is sealed. */
 const MAX_REPORT_BATCH_BYTES = 512 * 1024;
+/** How long unsealed Replay events may wait before their chunk is sealed. */
+const REPLAY_CHUNK_FLUSH_MS = 1000;
 
 function serializedBytes(value: unknown): number {
     const serialized = JSON.stringify(value);
@@ -178,8 +196,8 @@ function serializedBytes(value: unknown): number {
 }
 
 /**
- * Best-effort flush for Replay batches (issue 04 owns durable Replay chunks).
- * Clears staging only when a browser transport accepts the handoff.
+ * Best-effort flush of the shared queue for Image mode, which cannot read an
+ * acknowledgement. Clears staging only when the browser accepts the handoff.
  */
 function flushQueueBestEffort(): boolean {
     const batch = getCache();
@@ -194,26 +212,201 @@ function flushQueueBestEffort(): boolean {
     return true;
 }
 
-export function dispatchReportBatch<T>(
+/** The part of a Replay report item the chunker needs. */
+export interface ReplayChunkItem {
+    replayId: string;
+    sessionId?: string | undefined;
+}
+
+export interface ReplayBatchOptions {
+    /**
+     * Seal the open chunk for the item's replay now (default). `false` leaves
+     * the items in an open chunk that is sealed by size, after a short delay,
+     * by {@link sealReplayChunks}, or when the page hides.
+     */
+    seal?: boolean | undefined;
+}
+
+export interface SealReplayOptions {
+    /** Only seal this replay; default is every open replay. */
+    replayId?: string | undefined;
+    /** Start foreground delivery after sealing (default true). */
+    deliver?: boolean | undefined;
+}
+
+interface ReplayStage {
+    sessionId: string | undefined;
+    items: ReplayChunkItem[];
+    bytes: number;
+    timer: ReturnType<typeof setTimeout> | undefined;
+}
+
+const replayStages = new Map<string, ReplayStage>();
+/**
+ * Next chunk number per replay. Entries are kept after a replay ends so a late
+ * event can never restart numbering and reuse an acknowledged chunk id; the
+ * oldest entries are pruned to bound memory.
+ */
+const replayNextChunkIndex = new Map<string, number>();
+const MAX_TRACKED_REPLAYS = 500;
+
+function replayChunkId(replayId: string, index: number): string {
+    return `replay-chunk-${replayId}-${index}`;
+}
+
+/**
+ * Freeze the open chunk of one replay into an immutable Outbox record with a
+ * stable id. Registration in the Outbox mirror is synchronous; persistence
+ * follows. Returns whether a record was created.
+ */
+function sealReplayStage(replayId: string): boolean {
+    const stage = replayStages.get(replayId);
+    if (!stage) {
+        return false;
+    }
+    replayStages.delete(replayId);
+    if (stage.timer !== undefined) {
+        clearTimeout(stage.timer);
+    }
+    if (stage.items.length === 0) {
+        return false;
+    }
+
+    // The index is consumed even if encoding fails below: that chunk's data is
+    // lost, and the gap lets the collector report the replay as incomplete.
+    const index = replayNextChunkIndex.get(replayId) ?? 0;
+    replayNextChunkIndex.delete(replayId);
+    replayNextChunkIndex.set(replayId, index + 1);
+    if (replayNextChunkIndex.size > MAX_TRACKED_REPLAYS) {
+        const oldest = replayNextChunkIndex.keys().next().value;
+        if (oldest !== undefined) {
+            replayNextChunkIndex.delete(oldest);
+        }
+    }
+    try {
+        const envelope = createEnvelope(stage.items, {
+            id: replayChunkId(replayId, index),
+            replayChunk: {
+                replayId,
+                ...(stage.sessionId ? { sessionId: stage.sessionId } : {}),
+                index,
+            },
+        });
+        const record: OutboxRecord = {
+            id: envelope.id,
+            encodedBody: JSON.stringify(envelope),
+            createdAt: Date.now(),
+            kind: "replay-chunk",
+        };
+        void enqueueRecord(record);
+        return true;
+    } catch {
+        // A chunk that cannot be serialized can never be delivered.
+        return false;
+    }
+}
+
+function armReplayStageTimer(replayId: string, stage: ReplayStage): void {
+    if (stage.timer !== undefined) {
+        return;
+    }
+    const timer = setTimeout(() => {
+        stage.timer = undefined;
+        sealReplayChunks({ replayId });
+    }, REPLAY_CHUNK_FLUSH_MS);
+    (timer as { unref?: () => void }).unref?.();
+    stage.timer = timer;
+}
+
+/**
+ * Seal open Replay chunks into the persistent Outbox and, unless
+ * `deliver: false`, start foreground delivery.
+ */
+export function sealReplayChunks(options: SealReplayOptions = {}): void {
+    const replayIds = options.replayId !== undefined
+        ? [options.replayId]
+        : [...replayStages.keys()];
+    let sealed = false;
+    for (const replayId of replayIds) {
+        sealed = sealReplayStage(replayId) || sealed;
+    }
+    if (sealed && options.deliver !== false) {
+        resumeDelivery();
+    }
+}
+
+function stageReplayItems(data: ReplayChunkItem[], seal: boolean): void {
+    // Replay is large and unacknowledgeable over Image mode, so it is only
+    // uploaded as acknowledged chunks over foreground HTTP.
+    if (
+        !config.url ||
+        typeof window === "undefined" ||
+        config.isImageUpload
+    ) {
+        return;
+    }
+    installLifecycleFlush();
+
+    const touched = new Set<string>();
+    let sealed = false;
+    for (const item of data) {
+        const replayId = item.replayId;
+        if (typeof replayId !== "string" || replayId === "") {
+            continue;
+        }
+        let stage = replayStages.get(replayId);
+        const itemBytes = serializedBytes(item);
+        if (
+            stage &&
+            stage.items.length > 0 &&
+            stage.bytes + itemBytes > MAX_REPORT_BATCH_BYTES
+        ) {
+            sealed = sealReplayStage(replayId) || sealed;
+            stage = undefined;
+        }
+        if (!stage) {
+            stage = {
+                sessionId: item.sessionId,
+                items: [],
+                bytes: 0,
+                timer: undefined,
+            };
+            replayStages.set(replayId, stage);
+        }
+        stage.items.push(item);
+        stage.bytes += itemBytes;
+        touched.add(replayId);
+    }
+
+    for (const replayId of touched) {
+        const stage = replayStages.get(replayId);
+        if (!stage) {
+            continue;
+        }
+        if (seal) {
+            sealed = sealReplayStage(replayId) || sealed;
+        } else {
+            armReplayStageTimer(replayId, stage);
+        }
+    }
+    if (sealed) {
+        resumeDelivery();
+    }
+}
+
+/**
+ * Send a group of related Replay events as persistent, independently
+ * acknowledged chunks. Chunks bypass ordinary `batchSize`, are numbered per
+ * replay, and are delivered only by foreground HTTP — never Beacon/keepalive.
+ * Each event still notifies subscribers and `onReport` regardless of delivery.
+ */
+export function dispatchReplayBatch<T extends ReplayChunkItem>(
     data: T[],
     onReport?: ReportCallback<T>,
+    options: ReplayBatchOptions = {},
 ): void {
     if (data.length === 0) return;
-    invokeSafely(() => {
-        if (!config.url) return;
-        installLifecycleFlush();
-        let chunkBytes = 0;
-        for (const item of data) {
-            const itemBytes = serializedBytes(item);
-            if (chunkBytes > 0 && chunkBytes + itemBytes > MAX_REPORT_BATCH_BYTES) {
-                flushQueueBestEffort();
-                chunkBytes = 0;
-            }
-            addCache(item);
-            chunkBytes += itemBytes;
-        }
-        flushQueueBestEffort();
-    });
+    invokeSafely(() => stageReplayItems(data, options.seal !== false));
     for (const item of data) {
         notifyReportListeners(item);
         if (onReport) invokeSafely(() => onReport(item));
@@ -330,6 +523,7 @@ export function report<T>(data: T): boolean {
 }
 
 let flushInFlight: Promise<boolean> | undefined;
+let rerunRequested = false;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
 export interface FlushOptions {
@@ -444,6 +638,8 @@ export async function flushReportQueueAsync(
             // A running pass may already have skipped records still in backoff.
             return flushInFlight.then(() => flushReportQueueAsync(options));
         }
+        // A record sealed while a pass is running was not seen by that pass.
+        rerunRequested = true;
         return flushInFlight;
     }
 
@@ -451,10 +647,14 @@ export async function flushReportQueueAsync(
         let flushed = false;
         try {
             while (true) {
+                rerunRequested = false;
                 const result = await persistAndDeliverStagedBatch(options);
                 flushed = result || flushed;
                 // Image mode is a single best-effort attempt per flush.
-                if (getCache().length === 0 || config.isImageUpload) {
+                if (
+                    config.isImageUpload ||
+                    (getCache().length === 0 && !rerunRequested)
+                ) {
                     return flushed;
                 }
             }
@@ -495,6 +695,8 @@ function flushForLifecycle(): void {
         return;
     }
 
+    // Persist open Replay chunks, but never hand them to Beacon/keepalive.
+    sealReplayChunks({ deliver: false });
     const record = stageBatchRecord();
     if (record) {
         // Registers in the synchronous mirror before the IndexedDB write.
@@ -559,6 +761,14 @@ export function resetDeliveryRuntimeForTests(): void {
         retryTimer = undefined;
     }
     flushInFlight = undefined;
+    rerunRequested = false;
+    for (const stage of replayStages.values()) {
+        if (stage.timer !== undefined) {
+            clearTimeout(stage.timer);
+        }
+    }
+    replayStages.clear();
+    replayNextChunkIndex.clear();
     lifecycleWindow = undefined;
     resetOutboxQueueForTests();
     resetDeliveryHealthForTests();

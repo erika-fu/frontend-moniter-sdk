@@ -197,6 +197,42 @@ describe("SQLiteReportStore", () => {
         store.close();
     });
 
+    it("does not let expired or cleared replay chunks vouch for a later upload of the same replay", () => {
+        const chunk = (id: string, index: number, timestamp: number) => ({
+            ...report(id),
+            timestamp,
+            replayChunk: { replayId: "reused-replay", index },
+            data: [{
+                type: "replay",
+                subType: "event",
+                replayId: "reused-replay",
+                sessionId: "session",
+                replayOffset: index,
+                event: { type: index === 0 ? 2 : 3, timestamp: timestamp + index },
+            }],
+        });
+        for (const clear of [
+            (store: SQLiteReportStore) => store.cleanupBefore(5_000),
+            (store: SQLiteReportStore) => store.clearAll(),
+        ]) {
+            const path = `/tmp/monitoring-${Date.now()}-${Math.random()}.sqlite`;
+            paths.push(path);
+            const store = new SQLiteReportStore(path);
+            store.save(chunk("old-chunk-0", 0, 1_000));
+            clear(store);
+
+            store.save(chunk("new-chunk-1", 1, 10_000));
+
+            expect(store.queryReplays({ page: 1, pageSize: 10 }).items[0])
+                .toMatchObject({
+                    status: "incomplete",
+                    chunkCount: 1,
+                    missingChunks: [0],
+                });
+            store.close();
+        }
+    });
+
     it("clears all monitoring records including errors, replays, and source maps", () => {
         const path = `/tmp/monitoring-${Date.now()}-${Math.random()}.sqlite`;
         paths.push(path);

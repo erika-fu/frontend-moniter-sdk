@@ -188,7 +188,7 @@ Performance、Behavior、Error 以及普通 Replay 相关报告共用一个模�
 - 当 `url` 为空时，`lazyReportBatch()` 不会将报告入队。全局订阅者和 `onReport` 仍会收到它。
 - 默认 `batchSize` 为 `5`；运行时批处理将配置的 `0` 视为单条阈值。
 - 当页面触发 `pagehide`、可见性变为 `hidden`，或应用代码调用 `flushReportQueue()` 时，会尝试发送不完整批次。
-- Replay 使用的 `dispatchReportBatch()` 共享该缓存，并会在加入当前数据块后执行 flush，因此也可能一并发送此前未满阈值的普通批次。
+- Replay 不再共享该缓存：`dispatchReplayBatch()` 把事件封口为独立的持久回放块，只走前台 `fetch`（见 [reporting](reporting.md) §8）；它触发的投递也会顺带重试 Outbox 中已到期的普通记录。
 - 没有定时器周期性 flush。不完整批次可能一直留在内存中，直至达到阈值、发生生命周期事件、显式 flush 或报告批次 flush。
 - 队列不持久化。崩溃或页面终止可能丢失没有被任何传输方式接受的报告。
 - 序列化失败、没有可用传输方式或传输立即拒绝会保留队列。一旦 Image 赋值、XHR 调度或 Beacon 接受返回 `true`，队列就会被清空；后续网络或服务端失败不能恢复它。因此，不可序列化值可能会阻塞后续 flush，直到坏数据被移除或队列被内部清除。
