@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   init,
@@ -7,60 +8,73 @@ import {
 } from "../src/index.js";
 import frontendMonitor from "../src/index.js";
 import {
+  clearOutboxForTests,
+  resetOutboxConnectionForTests,
+} from "../src/outbox/store.js";
+import {
   clearReportQueue,
+  flushReportQueueAsync,
   resetReportConfig,
 } from "../src/report.js";
 
 describe("reporting after SDK initialization", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     resetReportConfig();
     clearReportQueue();
+    resetOutboxConnectionForTests();
+    await clearOutboxForTests();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     stopObserveBehavior();
     vi.unstubAllGlobals();
+    resetOutboxConnectionForTests();
+    await clearOutboxForTests();
   });
 
-  it("reports collected data with the initialized project identity", () => {
-    const images: Array<{ src: string }> = [];
+  function stubAcceptingFetch() {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const envelope = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({
+          status: "accepted",
+          acceptedIds: [envelope.id],
+        }),
+        {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
 
+  it("reports collected data with the initialized project identity", async () => {
     vi.stubGlobal("window", {
       location: { href: "https://demo.example.com/" },
       addEventListener: vi.fn(),
+      document: { addEventListener: vi.fn(), visibilityState: "visible" },
+      navigator: { userAgent: "vitest", language: "en-US" },
     });
+    vi.stubGlobal("navigator", (window as Window).navigator);
     vi.stubGlobal("document", { referrer: "" });
     vi.stubGlobal("performance", { now: () => 42 });
     vi.stubGlobal("crypto", { randomUUID: () => "pv-id" });
-    vi.stubGlobal(
-      "Image",
-      class {
-        private value = "";
-
-        set src(src: string) {
-          this.value = src;
-          images.push(this);
-        }
-
-        get src(): string {
-          return this.value;
-        }
-      },
-    );
+    const fetchMock = stubAcceptingFetch();
 
     init({
-      url: "/reportData",
+      url: "/api/v1/reportData",
       projectName: "sdk-demo",
       appId: "vue-demo",
       userId: "demo-user",
-      isImageUpload: true,
       batchSize: 1,
     });
     observePV();
+    await flushReportQueueAsync();
 
-    expect(images).toHaveLength(1);
-    const requestUrl = new URL(images[0]!.src, "https://demo.example.com");
-    expect(JSON.parse(requestUrl.searchParams.get("data") ?? "")).toMatchObject(
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject(
       {
         protocolVersion: 1,
         id: expect.stringMatching(/^id-/),
@@ -140,8 +154,7 @@ describe("reporting after SDK initialization", () => {
     );
   });
 
-  it("reports errors after a click path contains circular DOM references", () => {
-    const images: Array<{ src: string }> = [];
+  it("reports errors after a click path contains circular DOM references", async () => {
     const eventHandlers = new Map<string, (event: Event) => void>();
     const attributes: Record<string, string> = { "data-track": "vue-error" };
     const target = {
@@ -180,27 +193,15 @@ describe("reporting after SDK initialization", () => {
       ),
       removeEventListener: vi.fn(),
       performance: { now: () => 42 },
+      document: { addEventListener: vi.fn(), visibilityState: "visible" },
+      navigator: { userAgent: "vitest", language: "en-US" },
     });
+    vi.stubGlobal("navigator", (window as Window).navigator);
     vi.stubGlobal("performance", { now: () => 42 });
-    vi.stubGlobal(
-      "Image",
-      class {
-        private value = "";
-
-        set src(src: string) {
-          this.value = src;
-          images.push(this);
-        }
-
-        get src(): string {
-          return this.value;
-        }
-      },
-    );
+    const fetchMock = stubAcceptingFetch();
 
     frontendMonitor.init({
-      url: "/reportData",
-      isImageUpload: true,
+      url: "/api/v1/reportData",
       batchSize: 1,
     });
     observeClick({ clickAttributes: ["data-track"] });
@@ -215,11 +216,10 @@ describe("reporting after SDK initialization", () => {
       null,
       "native event handler",
     );
+    await flushReportQueueAsync();
 
-    expect(images).toHaveLength(2);
-    const reports = images.map((image) => {
-      const requestUrl = new URL(image.src, "https://demo.example.com");
-      return JSON.parse(requestUrl.searchParams.get("data") ?? "").data[0];
+    const reports = fetchMock.mock.calls.flatMap((call) => {
+      return JSON.parse(String(call[1]?.body)).data as unknown[];
     });
     expect(reports).toEqual([
       expect.objectContaining({

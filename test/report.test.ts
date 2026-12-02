@@ -1,9 +1,15 @@
+import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearOutboxForTests,
+  resetOutboxConnectionForTests,
+} from "../src/outbox/store.js";
 import {
   clearReportQueue,
   dispatchReport,
   dispatchReportBatch,
   flushReportQueue,
+  flushReportQueueAsync,
   getReportConfig,
   lazyReportBatch,
   report,
@@ -13,16 +19,48 @@ import {
 } from "../src/report.js";
 
 describe("reporting", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     resetReportConfig();
     clearReportQueue();
-    vi.useFakeTimers();
+    resetOutboxConnectionForTests();
+    await clearOutboxForTests();
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
+  afterEach(async () => {
     vi.unstubAllGlobals();
+    resetOutboxConnectionForTests();
+    await clearOutboxForTests();
   });
+
+  function stubWindow(overrides: Record<string, unknown> = {}) {
+    vi.stubGlobal("window", {
+      location: { href: "https://example.com/" },
+      navigator: { sendBeacon: vi.fn(() => true), userAgent: "vitest", language: "en" },
+      requestIdleCallback: (callback: () => void) => callback(),
+      addEventListener: vi.fn(),
+      document: { addEventListener: vi.fn(), visibilityState: "visible" },
+      ...overrides,
+    });
+    vi.stubGlobal("navigator", (window as Window).navigator);
+  }
+
+  function stubAcceptingFetch() {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const envelope = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({
+          status: "accepted",
+          acceptedIds: [envelope.id],
+        }),
+        {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
 
   it("merges defined configuration values, including false and zero", () => {
     setConfig({
@@ -54,11 +92,7 @@ describe("reporting", () => {
     const sendBeacon = vi.fn<(url: string, data: string) => boolean>(
       () => true,
     );
-    vi.stubGlobal("window", {
-      navigator: { sendBeacon },
-      requestIdleCallback: (callback: () => void) => callback(),
-    });
-    vi.stubGlobal("navigator", window.navigator);
+    stubWindow({ navigator: { sendBeacon } });
     setConfig({
       url: "/monitor",
       projectName: "storefront",
@@ -106,37 +140,60 @@ describe("reporting", () => {
     });
   });
 
-  it("reports and clears a batch as soon as batchSize is reached", () => {
-    const sendBeacon = vi.fn<(url: string, data: string) => boolean>(
-      () => true,
-    );
-    vi.stubGlobal("window", {
-      navigator: { sendBeacon },
-      requestIdleCallback: (callback: () => void) => callback(),
-    });
-    vi.stubGlobal("navigator", window.navigator);
-    setConfig({ url: "/monitor", batchSize: 2 });
+  it("reports and clears a batch as soon as batchSize is reached", async () => {
+    stubWindow();
+    const fetchMock = stubAcceptingFetch();
+    setConfig({ url: "/api/v1/reportData", batchSize: 2 });
 
     lazyReportBatch({ sequence: 1 });
-    expect(sendBeacon).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
 
     lazyReportBatch({ sequence: 2 });
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    await flushReportQueueAsync();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(
-      JSON.parse(String(sendBeacon.mock.calls[0]?.[1])).data,
+      JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).data,
     ).toEqual([{ sequence: 1 }, { sequence: 2 }]);
 
     lazyReportBatch({ sequence: 3 });
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Image-mode batches on the legacy image transport without using the Outbox", async () => {
+    const images: Array<{ src: string }> = [];
+    stubWindow();
+    vi.stubGlobal(
+      "Image",
+      class {
+        private value = "";
+
+        set src(src: string) {
+          this.value = src;
+          images.push(this);
+        }
+
+        get src(): string {
+          return this.value;
+        }
+      },
+    );
+    const fetchMock = stubAcceptingFetch();
+    setConfig({ url: "/reportData", isImageUpload: true, batchSize: 1 });
+
+    lazyReportBatch({ sequence: 1 });
+    await flushReportQueueAsync();
+
+    expect(images).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const requestUrl = new URL(images[0]!.src, "https://example.com");
+    expect(JSON.parse(requestUrl.searchParams.get("data") ?? "").data).toEqual([
+      { sequence: 1 },
+    ]);
   });
 
   it("sends a replay batch together even when ordinary batchSize is one", () => {
     const sendBeacon = vi.fn<(url: string, data: string) => boolean>(() => true);
-    vi.stubGlobal("window", {
-      navigator: { sendBeacon },
-      addEventListener: vi.fn(),
-    });
-    vi.stubGlobal("navigator", window.navigator);
+    stubWindow({ navigator: { sendBeacon } });
     setConfig({ url: "/monitor", batchSize: 1 });
 
     dispatchReportBatch([{ type: "replay", replayOffset: 1 }, { type: "replay", replayOffset: 2 }]);
@@ -167,40 +224,48 @@ describe("reporting", () => {
     });
   });
 
-  it("keeps a batch when sendBeacon rejects it", () => {
-    const sendBeacon = vi
-      .fn<(url: string, data: string) => boolean>()
-      .mockReturnValueOnce(false)
-      .mockReturnValueOnce(true);
-    vi.stubGlobal("window", {
-      navigator: { sendBeacon },
-      requestIdleCallback: (callback: () => void) => callback(),
-      addEventListener: vi.fn(),
-    });
-    vi.stubGlobal("navigator", window.navigator);
-    setConfig({ url: "/monitor", batchSize: 2 });
+  it("keeps a batch in the Outbox when delivery is not acknowledged", async () => {
+    stubWindow();
+    const fetchMock = vi
+      .fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async (_url, init) => {
+        const envelope = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            status: "accepted",
+            acceptedIds: [envelope.id],
+          }),
+          {
+            status: 202,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    setConfig({ url: "/api/v1/reportData", batchSize: 2 });
 
     expect(lazyReportBatch({ sequence: 1 })).toBe(false);
-    expect(lazyReportBatch({ sequence: 2 })).toBe(false);
-    expect(flushReportQueue()).toBe(true);
-    expect(JSON.parse(String(sendBeacon.mock.calls[1]?.[1])).data).toEqual([
+    expect(lazyReportBatch({ sequence: 2 })).toBe(true);
+    await flushReportQueueAsync();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await flushReportQueueAsync();
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)).data).toEqual([
       { sequence: 1 },
       { sequence: 2 },
     ]);
   });
 
-  it("flushes an incomplete batch explicitly", () => {
-    const sendBeacon = vi.fn(() => true);
-    vi.stubGlobal("window", {
-      navigator: { sendBeacon },
-      addEventListener: vi.fn(),
-    });
-    vi.stubGlobal("navigator", window.navigator);
-    setConfig({ url: "/monitor", batchSize: 5 });
+  it("flushes an incomplete batch explicitly", async () => {
+    stubWindow();
+    const fetchMock = stubAcceptingFetch();
+    setConfig({ url: "/api/v1/reportData", batchSize: 5 });
 
     lazyReportBatch({ sequence: 1 });
     expect(flushReportQueue()).toBe(true);
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    await flushReportQueueAsync();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(flushReportQueue()).toBe(false);
   });
 });

@@ -473,7 +473,7 @@ Replay 采集
 
 ### 浏览器交接 ≠ 采集端持久化
 
-`sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。当前 SDK 运行时仍可能在交接成功后清空内存队列；耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
+`sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。普通 Behavior / Performance / Error 批次现已先写入 IndexedDB Outbox，再用前台 `fetch` 投递，仅在收到 `acceptedIds` 命名该 `id` 的确认后删除；Image 模式与 Replay 仍走尽力而为的旧传输。耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
 
 ## 9. 最小配置
 
@@ -607,7 +607,7 @@ Browser handoff is not collector persistence:
 - XHR success only means the asynchronous send was scheduled.
 - Only a versioned collector acknowledgement naming an envelope id permits durable Outbox deletion of that id.
 
-Current SDK runtime still clears the in-memory queue after handoff acceptance and does not yet read acknowledgements. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
+Normal Behavior, Performance, and Error batches are now persisted to an IndexedDB Outbox before foreground `fetch` delivery, and are deleted only after an acknowledgement whose `acceptedIds` names the envelope `id`. Image mode and Replay still use the legacy best-effort transport. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
 
 ### Collector acknowledgement
 

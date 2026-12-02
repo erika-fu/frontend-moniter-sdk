@@ -3,6 +3,8 @@ import config, {
     type ReportConfigOptions,
 } from "./config.js";
 import { addCache, clearCache, getCache } from "./cache.js";
+import { deliverPendingOutbox } from "./outbox/deliver.js";
+import { putOutboxRecord } from "./outbox/store.js";
 
 export {
     getReportConfig,
@@ -161,6 +163,23 @@ function serializedBytes(value: unknown): number {
     return serialized.length;
 }
 
+/**
+ * Best-effort flush for Replay batches (issue 04 owns durable Replay chunks).
+ * Clears staging only when a browser transport accepts the handoff.
+ */
+function flushQueueBestEffort(): boolean {
+    const batch = getCache();
+    if (batch.length === 0) {
+        return false;
+    }
+
+    if (!report(batch)) {
+        return false;
+    }
+    clearCache();
+    return true;
+}
+
 export function dispatchReportBatch<T>(
     data: T[],
     onReport?: ReportCallback<T>,
@@ -173,13 +192,13 @@ export function dispatchReportBatch<T>(
         for (const item of data) {
             const itemBytes = serializedBytes(item);
             if (chunkBytes > 0 && chunkBytes + itemBytes > MAX_REPORT_BATCH_BYTES) {
-                flushQueue();
+                flushQueueBestEffort();
                 chunkBytes = 0;
             }
             addCache(item);
             chunkBytes += itemBytes;
         }
-        flushQueue();
+        flushQueueBestEffort();
     });
     for (const item of data) {
         notifyReportListeners(item);
@@ -296,18 +315,93 @@ export function report<T>(data: T): boolean {
     return false;
 }
 
-function flushQueue(): boolean {
-    // 先读取快照，只有传输被接受后才清理缓存，避免失败时丢数据。
-    const batch = getCache();
-    if (batch.length === 0) {
+let flushInFlight: Promise<boolean> | undefined;
+
+async function persistAndDeliverStagedBatch(): Promise<boolean> {
+    if (!config.url || typeof window === "undefined") {
         return false;
     }
 
-    if (!report(batch)) {
+    // Image mode cannot read an acknowledgement, so it stays on the legacy
+    // best-effort transport instead of claiming durable delivery.
+    if (config.isImageUpload) {
+        return flushQueueBestEffort();
+    }
+
+    const batch = getCache();
+    let persistedNew = false;
+
+    if (batch.length > 0) {
+        let encodedBody: string;
+        let envelopeId: string;
+        try {
+            const envelope = createEnvelope(batch);
+            envelopeId = envelope.id;
+            encodedBody = JSON.stringify(envelope);
+        } catch {
+            return false;
+        }
+
+        // Clear staging before any await so concurrent reports are not wiped
+        // or merged into this envelope. Restore the snapshot if persist fails.
+        clearCache();
+        try {
+            await putOutboxRecord({
+                id: envelopeId,
+                encodedBody,
+                createdAt: Date.now(),
+            });
+            persistedNew = true;
+        } catch {
+            for (const item of batch) {
+                addCache(item);
+            }
+            return false;
+        }
+    }
+
+    const outcomes = await deliverPendingOutbox(config.url);
+    return persistedNew || outcomes.length > 0;
+}
+
+/**
+ * Persist the staged batch as one immutable Outbox envelope, then attempt
+ * foreground delivery. Staging is cleared only after a successful persist.
+ * Outbox records are deleted only when the collector acknowledges their id.
+ */
+export async function flushReportQueueAsync(): Promise<boolean> {
+    if (flushInFlight) {
+        return flushInFlight;
+    }
+
+    flushInFlight = (async () => {
+        let flushed = false;
+        try {
+            while (true) {
+                const result = await persistAndDeliverStagedBatch();
+                flushed = result || flushed;
+                if (getCache().length === 0) {
+                    return flushed;
+                }
+            }
+        } finally {
+            flushInFlight = undefined;
+        }
+    })();
+
+    return flushInFlight;
+}
+
+function flushQueue(): boolean {
+    if (!config.url || typeof window === "undefined") {
         return false;
     }
-    clearCache();
-    return true;
+
+    const batch = getCache();
+    // Kick durable persist + fetch delivery (also drains pending Outbox).
+    // Boolean means staging had data to flush, not collector acknowledgement.
+    void flushReportQueueAsync();
+    return batch.length > 0;
 }
 
 function installLifecycleFlush(): void {
@@ -354,6 +448,7 @@ export function lazyReportBatch(data: unknown): boolean {
 
 /**
  * 立即上报当前缓存中的数据，不足一个批次的数据也会被发送。
+ * 返回 true 表示已启动耐久投递，不代表服务端确认。
  */
 export function flushReportQueue(): boolean {
     return flushQueue();
