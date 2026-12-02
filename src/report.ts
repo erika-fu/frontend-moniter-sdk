@@ -8,6 +8,7 @@ import {
     handoffPendingForLifecycle,
     resetLifecycleHandoffForTests,
 } from "./outbox/deliver.js";
+import { requestBackgroundRetry } from "./outbox/backgroundSync.js";
 import { resetDeliveryHealthForTests } from "./outbox/health.js";
 import {
     enqueueRecord,
@@ -678,6 +679,22 @@ function rescheduleRetryTimer(): void {
 }
 
 /**
+ * Arm the foreground retry timer and, when the application opted in, ask the
+ * browser for one extra background retry opportunity. Both are triggers only:
+ * the background one never replaces foreground delivery.
+ */
+function armRetryTriggers(): void {
+    rescheduleRetryTimer();
+    if (
+        config.url &&
+        !config.isImageUpload &&
+        pendingSnapshot().length > 0
+    ) {
+        void requestBackgroundRetry();
+    }
+}
+
+/**
  * Persist the staged batch as one immutable Outbox envelope, then attempt
  * delivery of every record whose retry time has arrived. Records are deleted
  * only when the collector acknowledges their id; failures schedule a retry.
@@ -714,7 +731,7 @@ export async function flushReportQueueAsync(
             return flushed;
         } finally {
             flushInFlight = undefined;
-            rescheduleRetryTimer();
+            armRetryTriggers();
         }
     })();
 
@@ -754,7 +771,7 @@ function flushForLifecycle(): void {
         void enqueueRecord(record);
     }
     handoffPendingForLifecycle(config.url);
-    rescheduleRetryTimer();
+    armRetryTriggers();
 }
 
 function resumeDelivery(options: FlushOptions = {}): void {

@@ -61,6 +61,19 @@ export {
     type ReportEnvelope,
 } from "./report.js";
 
+export {
+    handleOutboxSync,
+    installOutboxSyncHandler,
+    type OutboxSyncEventLike,
+    type OutboxSyncOptions,
+    type OutboxSyncScope,
+} from "./outbox/serviceWorker.js";
+export {
+    BACKGROUND_SYNC_TAG,
+    type BackgroundTriggerHealth,
+    type BackgroundTriggerState,
+} from "./outbox/backgroundSync.js";
+
 export type SDKReportData =
     | BehaviorReportData
     | ErrorReportData

@@ -1,4 +1,9 @@
 import {
+    getBackgroundTriggerHealth,
+    resetBackgroundTriggerForTests,
+    type BackgroundTriggerHealth,
+} from "./backgroundSync.js";
+import {
     OUTBOX_CATEGORIES,
     describeCategory,
     emptyUsage,
@@ -66,6 +71,11 @@ export interface DeliveryHealth {
     storagePersistence: StoragePersistence;
     /** Diagnostic rejected records removed to honour the retention bound. */
     purgedRejectedRecords: number;
+    /**
+     * Availability of the optional Background Sync retry trigger. Separate
+     * from acknowledgement: a registered trigger delivers nothing by itself.
+     */
+    backgroundTrigger: BackgroundTriggerHealth;
 }
 
 interface Counters {
@@ -234,9 +244,11 @@ export function composeDeliveryHealth(
         quotaFailures: counters.quotaFailures,
         storagePersistence: counters.storagePersistence,
         purgedRejectedRecords: counters.purgedRejectedRecords,
+        backgroundTrigger: getBackgroundTriggerHealth(),
     };
 }
 
 export function resetDeliveryHealthForTests(): void {
     counters = initialCounters();
+    resetBackgroundTriggerForTests();
 }

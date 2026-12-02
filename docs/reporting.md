@@ -527,6 +527,24 @@ init({
 
 `getDeliveryHealth().state` 取值：`healthy`、`warning`（软阈值 / 长期待投递 / 持久化被拒）、`degraded`（不再具备耐久性）、`storage-full`（某预算耗尽或浏览器配额失败）。
 
+### 可选的 Service Worker 重试触发
+
+前台投递在没有 Service Worker、没有 Background Sync 时依然完整、正确。若应用**已经**自行注册了 Service Worker，可以显式开启一个额外的重试机会：
+
+```ts
+// 页面
+init({ url: "/api/v1/reportData", backgroundSync: true });
+
+// 应用自己的 Service Worker 脚本
+import { installOutboxSyncHandler } from "frontend-moniter-sdk";
+installOutboxSyncHandler(self, { url: "/api/v1/reportData" });
+```
+
+- 默认关闭。开启后，每次投递结束或页面隐藏时若仍有未确认记录，SDK 通过已有的 Service Worker 注册请求一次 Background Sync（标签 `frontend-moniter-sdk-outbox`）。SDK 不会注册 Service Worker，也不会等待 `serviceWorker.ready`。
+- Service Worker 触发 `sync` 后读取同一个 IndexedDB Outbox，用**相同的稳定 Envelope `id`、逐字节相同的原始请求体**重发；只有 `acceptedIds` 命名该 `id` 的有效确认才删除记录，规则与前台一致。`Retry-After` 仍然生效。
+- **Background Sync 只是机会性的重试触发，不是投递保证。** 浏览器可能不支持、拒绝注册、延迟或根本不触发 `sync`，也可能重复触发或清除注册；这些情况下记录都保持待投递，由前台（启动、`online`、重新可见、退避到期）继续重试。同一信封被前台和 Service Worker 重复发送是安全的：服务端按 `id` 幂等确认。
+- `getDeliveryHealth().backgroundTrigger` 只描述触发器的可用性：`state`（`disabled`、`idle`、`unsupported`、`no-registration`、`registered`、`failed`）、`registrations`、`failures`、`lastRegisteredAt`、`lastFailure`。`registered` 不表示任何数据已送达；送达只体现在服务端确认，即 `pendingRecords` 下降与 `lastAckLatencyMs`。
+
 ### Replay 回放块
 
 Replay 以**持久、独立确认的回放块**上传，保留原有的错误前窗口、错误后继续录制、`replayId`、`sessionId` 和 `replayOffset` 语义。
@@ -732,6 +750,24 @@ init({
 ```
 
 `getDeliveryHealth().state` is one of `healthy`, `warning` (soft limit, long-pending, or refused storage persistence), `degraded` (not durably persisting), or `storage-full` (a budget is exhausted or the browser reported a quota failure).
+
+### Optional Service Worker retry trigger
+
+Foreground delivery is complete and correct without a Service Worker or Background Sync. If your application **already** registers its own Service Worker, you can explicitly opt in to one extra retry opportunity:
+
+```ts
+// page
+init({ url: "/api/v1/reportData", backgroundSync: true });
+
+// your own Service Worker script
+import { installOutboxSyncHandler } from "frontend-moniter-sdk";
+installOutboxSyncHandler(self, { url: "/api/v1/reportData" });
+```
+
+- Off by default. When enabled and records are still unacknowledged after a delivery pass or when the page hides, the SDK asks the existing registration for one Background Sync (tag `frontend-moniter-sdk-outbox`). It never registers a Service Worker and never waits on `serviceWorker.ready`.
+- On `sync`, the Service Worker reads the same IndexedDB Outbox and resends each record with the **same stable envelope `id` and byte-identical body**. A record is deleted only by a valid acknowledgement whose `acceptedIds` names its `id`, exactly as in the foreground. `Retry-After` is still honoured.
+- **Background Sync is an opportunistic retry trigger, not a delivery guarantee.** The browser may not support it, may deny registration, may delay or never fire the event, may fire it repeatedly, or may clear the registration. In every case records stay pending and the foreground keeps retrying (startup, `online`, visible, backoff expiry). Sending an envelope from both the foreground and the Service Worker is safe because the collector acknowledges by `id` idempotently.
+- `getDeliveryHealth().backgroundTrigger` describes only the trigger's availability: `state` (`disabled`, `idle`, `unsupported`, `no-registration`, `registered`, `failed`), `registrations`, `failures`, `lastRegisteredAt`, and `lastFailure`. `registered` does not mean anything was delivered; delivery shows up only through collector acknowledgement, that is, falling `pendingRecords` and `lastAckLatencyMs`.
 
 ### Collector acknowledgement
 

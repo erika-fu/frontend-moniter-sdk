@@ -1,4 +1,8 @@
 import {
+    resetBackgroundSyncOptions,
+    setBackgroundSyncEnabled,
+} from "./outbox/backgroundSync.js";
+import {
     resetCapacityOptions,
     setCapacityOptions,
     type OutboxCapacityOptions,
@@ -29,6 +33,13 @@ export interface ReportConfigOptions {
      * it never deletes an unacknowledged record.
      */
     outbox?: OutboxCapacityOptions | undefined;
+    /**
+     * Opt in to an optional Background Sync retry trigger. Only effective when
+     * the application already registers a Service Worker that calls
+     * `installOutboxSyncHandler`. It is an opportunistic extra retry, not a
+     * delivery guarantee; foreground delivery is complete without it.
+     */
+    backgroundSync?: boolean | undefined;
 }
 
 const DEFAULT_CONFIG: Readonly<ReportConfig> = {
@@ -71,6 +82,9 @@ export function setConfig(options: ReportConfigOptions = {}): void {
     if (options.outbox !== undefined) {
         setCapacityOptions(options.outbox);
     }
+    if (options.backgroundSync !== undefined) {
+        setBackgroundSyncEnabled(options.backgroundSync);
+    }
 }
 
 /**
@@ -86,6 +100,7 @@ export function getReportConfig(): Readonly<ReportConfig> {
 export function resetReportConfig(): void {
     Object.assign(config, DEFAULT_CONFIG);
     resetCapacityOptions();
+    resetBackgroundSyncOptions();
 }
 
 export default config;
