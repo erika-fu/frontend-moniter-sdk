@@ -491,7 +491,41 @@ SDK 对待投递的普通报告 Outbox 记录自动、透明地重试，无需�
 - `visibilitychange` → `hidden` 与 `pagehide` 只从待投递记录中按时间顺序挑选总计 **≤ 48 KiB** 的载荷，优先用 `fetch(..., { keepalive: true })`，不支持时用 `sendBeacon`。Beacon 返回 `true` 或 keepalive 已发出**都不会**删除记录；只有页面仍存活时收到有效 `acceptedIds` 确认才删除，否则下次前台重试。超出预算的记录以及**所有** Replay 回放块（无论大小）都不会被挑选，留在 Outbox 等待前台投递。
 - IndexedDB 不可用或写入失败时，SDK 退化为**有界内存**尽力而为通道（最多 20 条 / 1 MiB，超出丢弃最旧并计数），并通过 `degraded: true` 明示不再具备耐久性。
 
-`getDeliveryHealth()` 返回：`pendingRecords`、`pendingBytes`、`rejectedRecords`、`retryCount`、`lastAckLatencyMs`、`permanentRejections`、`lastRejection`、`persistenceFailures`、`degraded`、`memoryFallbackRecords`、`droppedMemoryRecords`。
+`getDeliveryHealth()` 返回：`pendingRecords`、`pendingBytes`、`rejectedRecords`、`retryCount`、`lastAckLatencyMs`、`permanentRejections`、`lastRejection`、`persistenceFailures`、`degraded`、`memoryFallbackRecords`、`droppedMemoryRecords`，以及下文“Outbox 容量治理”新增的 `state`、`capacity`、`persistenceFailureKind`、`quotaFailures`、`storagePersistence`、`purgedRejectedRecords`。
+
+### Outbox 容量治理
+
+持久 Outbox 对三类数据**各自独立**设置硬预算（记录数与字节数），互不挤占：
+
+| 类别 | 内容 | 默认预算 |
+| --- | --- | --- |
+| `normal` | Behavior / Performance 批次 | 500 条 / 4 MiB |
+| `error` | Error 批次（**保留容量**） | 200 条 / 2 MiB |
+| `replay` | Replay 回放块 | 64 条 / 16 MiB |
+
+- **保留错误容量**：Error 报告与其他报告在封包时就分开（同一批里既有 Error 又有其他数据，会生成两个 Envelope），并使用自己的预算，因此行为/性能数据或 Replay 的流量高峰不可能占满错误的持久空间。
+- **软阈值**（默认预算的 80%）与**长期待投递**（默认 24 小时仍未确认）使该类别进入 `warning`，先于任何硬拒绝可见。
+- **硬限制**：某类别达到记录数或字节上限后，SDK **拒绝新的持久写入**并计入 `capacity[类别].refusedRecords/refusedBytes`，整体 `state` 变为 `storage-full`、`degraded` 为 `true`。**绝不删除**任何尚未确认的已存记录。被拒绝的 Replay 块序号已被占用，因此服务端会把该回放显示为 `incomplete`（缺块）。
+- **恢复**：收到确认并删除记录（或记录被永久拒绝）即释放容量，无需重启 SDK，该类别立即恢复写入。重启后首次入队前，SDK 会先读取 IndexedDB 中已有记录，容量状态因此跨重载保持。
+- **显式可观测结果**：`persistenceFailureKind`（`none` / `unavailable` / `quota-exceeded` / `error`）区分 IndexedDB 不可用与配额写入失败（`quotaFailures` 累计；配额失败时 `state` 为 `storage-full`，该记录退入有界内存通道）；`storagePersistence`（`unknown` / `granted` / `denied` / `unsupported` / `error`）记录 `navigator.storage.persist()` 的结果，被浏览器拒绝只产生 `warning`，不影响投递；`capacity[类别].oldestPendingAgeMs` 与 `warnings: ["long-pending"]` 暴露长期待投递。
+- **显式产品策略**（不是隐藏的淘汰规则）：只有以下情形会让 SDK 放弃数据，且都有计数——硬预算拒绝新写入、单条记录本身超过类别字节预算（`refusedRecords`）、内存通道溢出（`droppedMemoryRecords`），以及被服务永久拒绝的诊断记录只保留最新 50 条（`purgedRejectedRecords`；它们不占用类别预算）。Replay 没有采样或自动丢弃策略。
+
+通过 `init({ outbox })` / `setConfig({ outbox })` 调整：
+
+```ts
+init({
+    url: "/api/v1/reportData",
+    outbox: {
+        normal: { maxRecords: 300, maxBytes: 2 * 1024 * 1024 },
+        error: { maxRecords: 200 },
+        replay: { maxBytes: 8 * 1024 * 1024 },
+        softThreshold: 0.8,   // (0, 1]
+        longPendingMs: 24 * 60 * 60 * 1000,
+    },
+});
+```
+
+`getDeliveryHealth().state` 取值：`healthy`、`warning`（软阈值 / 长期待投递 / 持久化被拒）、`degraded`（不再具备耐久性）、`storage-full`（某预算耗尽或浏览器配额失败）。
 
 ### Replay 回放块
 
@@ -663,7 +697,41 @@ Pending normal-report Outbox records are retried transparently:
 - `visibilitychange` to `hidden` and `pagehide` select pending records oldest-first within a combined **48 KiB** budget and hand them to `fetch(..., { keepalive: true })`, or `sendBeacon` when `fetch` is unavailable. Beacon acceptance or a started keepalive request never deletes a record; only a valid `acceptedIds` acknowledgement observed while the page is still alive does. Records over budget, and **all** Replay chunks regardless of size, are never selected and wait for foreground delivery.
 - When IndexedDB is unavailable or a write fails, the SDK falls back to a **bounded in-memory** best-effort lane (20 records / 1 MiB; the oldest is dropped and counted) and reports `degraded: true` rather than claiming durability.
 
-`getDeliveryHealth()` returns `pendingRecords`, `pendingBytes`, `rejectedRecords`, `retryCount`, `lastAckLatencyMs`, `permanentRejections`, `lastRejection`, `persistenceFailures`, `degraded`, `memoryFallbackRecords`, and `droppedMemoryRecords`.
+`getDeliveryHealth()` returns `pendingRecords`, `pendingBytes`, `rejectedRecords`, `retryCount`, `lastAckLatencyMs`, `permanentRejections`, `lastRejection`, `persistenceFailures`, `degraded`, `memoryFallbackRecords`, and `droppedMemoryRecords`, plus `state`, `capacity`, `persistenceFailureKind`, `quotaFailures`, `storagePersistence`, and `purgedRejectedRecords` from the capacity section below.
+
+### Outbox capacity governance
+
+The persistent Outbox gives each kind of data an **independent** hard budget (records and bytes), so categories cannot consume each other:
+
+| Category | Contents | Default budget |
+| --- | --- | --- |
+| `normal` | Behavior / Performance batches | 500 records / 4 MiB |
+| `error` | Error batches (**reserved capacity**) | 200 records / 2 MiB |
+| `replay` | Replay chunks | 64 records / 16 MiB |
+
+- **Reserved error capacity:** Error reports are enveloped apart from other reports (a mixed batch becomes two envelopes) and use their own budget, so a spike of behavior or performance reports, or of Replay chunks, cannot fill the durable space errors need.
+- **Soft thresholds** (80% of a budget by default) and **long-pending** records (unacknowledged for 24 h by default) move a category to `warning`, visible before any hard refusal.
+- **Hard limit:** when a category reaches its record or byte limit the SDK **refuses new durable writes** for that category, counts them in `capacity[category].refusedRecords/refusedBytes`, and reports `state: "storage-full"` with `degraded: true`. It **never deletes** a stored record that lacks an acknowledgement. A refused Replay chunk keeps its number, so the service shows that replay as `incomplete` (missing chunk).
+- **Recovery:** an acknowledged deletion (or a permanent rejection) frees capacity and the category accepts writes again without restarting the SDK. After a reload, the first enqueue reads the records already in IndexedDB before admitting anything, so capacity state survives restarts.
+- **Explicit outcomes:** `persistenceFailureKind` (`none` / `unavailable` / `quota-exceeded` / `error`) separates missing IndexedDB from a quota write failure (`quotaFailures` is cumulative; a quota failure reports `storage-full` and the record falls back to the bounded memory lane). `storagePersistence` (`unknown` / `granted` / `denied` / `unsupported` / `error`) records the `navigator.storage.persist()` result; a refusal is only a `warning` and delivery continues. `capacity[category].oldestPendingAgeMs` and `warnings: ["long-pending"]` expose records stuck for a long time.
+- **Explicit product policy, not hidden eviction.** The only ways the SDK gives up data are all counted: a hard budget refusing a new write, a single record larger than its category's byte budget (`refusedRecords`), memory-lane overflow (`droppedMemoryRecords`), and diagnostic records permanently rejected by the service being limited to the newest 50 (`purgedRejectedRecords`; they do not consume category budgets). There is no Replay sampling or automatic Replay drop.
+
+Tune it with `init({ outbox })` / `setConfig({ outbox })`:
+
+```ts
+init({
+    url: "/api/v1/reportData",
+    outbox: {
+        normal: { maxRecords: 300, maxBytes: 2 * 1024 * 1024 },
+        error: { maxRecords: 200 },
+        replay: { maxBytes: 8 * 1024 * 1024 },
+        softThreshold: 0.8,   // (0, 1]
+        longPendingMs: 24 * 60 * 60 * 1000,
+    },
+});
+```
+
+`getDeliveryHealth().state` is one of `healthy`, `warning` (soft limit, long-pending, or refused storage persistence), `degraded` (not durably persisting), or `storage-full` (a budget is exhausted or the browser reported a quota failure).
 
 ### Collector acknowledgement
 

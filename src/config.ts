@@ -1,3 +1,9 @@
+import {
+    resetCapacityOptions,
+    setCapacityOptions,
+    type OutboxCapacityOptions,
+} from "./outbox/capacity.js";
+
 export interface ReportConfig {
     url: string;
     projectName: string;
@@ -16,6 +22,13 @@ export interface ReportConfigOptions {
     release?: string | undefined;
     isImageUpload?: boolean | undefined;
     batchSize?: number | undefined;
+    /**
+     * Persistent Outbox capacity policy: independent hard budgets per
+     * category (`normal`, `error`, `replay`), a soft warning threshold, and
+     * the long-pending age. Reaching a hard budget refuses new durable writes;
+     * it never deletes an unacknowledged record.
+     */
+    outbox?: OutboxCapacityOptions | undefined;
 }
 
 const DEFAULT_CONFIG: Readonly<ReportConfig> = {
@@ -55,6 +68,9 @@ export function setConfig(options: ReportConfigOptions = {}): void {
     if (options.batchSize !== undefined) {
         config.batchSize = Math.max(0, Math.floor(options.batchSize));
     }
+    if (options.outbox !== undefined) {
+        setCapacityOptions(options.outbox);
+    }
 }
 
 /**
@@ -69,6 +85,7 @@ export function getReportConfig(): Readonly<ReportConfig> {
  */
 export function resetReportConfig(): void {
     Object.assign(config, DEFAULT_CONFIG);
+    resetCapacityOptions();
 }
 
 export default config;

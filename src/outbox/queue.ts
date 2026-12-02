@@ -1,21 +1,40 @@
 import {
+    addToUsage,
+    admissionDecision,
+    categoryOf,
+    emptyUsage,
+    getCapacityPolicy,
+} from "./capacity.js";
+import {
+    clearCapacityBlock,
     composeDeliveryHealth,
+    emptyUsageByCategory,
+    recordCapacityRefusal,
     recordDroppedMemoryRecords,
     recordPersistenceFailure,
     recordPersistenceOk,
+    recordPurgedRejectedRecords,
     type DeliveryHealth,
     type QueueStats,
 } from "./health.js";
 import {
+    classifyStorageError,
     deleteOutboxRecords,
     listOutboxRecords,
     putOutboxRecord,
+    type OutboxCategory,
     type OutboxRecord,
 } from "./store.js";
 
 /** Bounds for the explicit non-durable fallback used when IndexedDB fails. */
 export const MEMORY_FALLBACK_MAX_RECORDS = 20;
 export const MEMORY_FALLBACK_MAX_BYTES = 1024 * 1024;
+/**
+ * Product policy for permanently rejected records, which are never retried:
+ * only the newest few are kept for diagnostics. They do not count toward a
+ * capacity budget, and removals are counted in `purgedRejectedRecords`.
+ */
+export const MAX_REJECTED_DIAGNOSTIC_RECORDS = 50;
 
 /**
  * Synchronous view of every known unacknowledged record. IndexedDB stays the
@@ -27,6 +46,27 @@ let mirror = new Map<string, OutboxRecord>();
 const memoryOnly = new Set<string>();
 /** Ids whose IndexedDB write has not finished yet. */
 const persisting = new Set<string>();
+/** Ids registered in the mirror that still await their admission decision. */
+const provisional = new Set<string>();
+/**
+ * Whether persisted records have been read into the mirror at least once.
+ * Capacity is accounted from the mirror, so admission waits for this after a
+ * restart to see the usage left by an earlier page load.
+ */
+let hydrated = false;
+let hydration: Promise<void> | undefined;
+
+/**
+ * Read persisted records into the mirror once. Started as soon as reporting is
+ * configured, so it normally finishes long before the first record is written.
+ */
+export function hydrateOutbox(): Promise<void> {
+    if (hydrated) {
+        return Promise.resolve();
+    }
+    hydration ??= loadRecords().then(() => undefined);
+    return hydration;
+}
 
 export function byteLength(value: string): number {
     if (typeof TextEncoder !== "undefined") {
@@ -64,24 +104,95 @@ function enforceMemoryBound(): void {
 }
 
 /**
- * Register a record in the mirror synchronously, then persist it. A storage
- * failure moves it to the bounded in-memory fallback and degrades health.
+ * Whether a mirror record occupies persistent capacity. Rejected records,
+ * memory-lane records, and records still waiting for their admission decision
+ * do not.
+ */
+function countsTowardCapacity(record: OutboxRecord): boolean {
+    return (
+        record.status !== "rejected" &&
+        !memoryOnly.has(record.id) &&
+        !provisional.has(record.id)
+    );
+}
+
+/** Persistent usage of one category, ignoring `excludeId` (a re-enqueue). */
+function categoryUsage(category: OutboxCategory, excludeId?: string) {
+    const usage = emptyUsage();
+    for (const stored of mirror.values()) {
+        if (
+            stored.id !== excludeId &&
+            countsTowardCapacity(stored) &&
+            categoryOf(stored) === category
+        ) {
+            addToUsage(usage, byteLength(stored.encodedBody), stored.createdAt);
+        }
+    }
+    return usage;
+}
+
+/**
+ * Decide whether the category budget can take a new durable write, and count
+ * the refusal when it cannot. A refusal never evicts a stored record.
+ */
+function admitOrRefuse(record: OutboxRecord): boolean {
+    const category = categoryOf(record);
+    const bytes = byteLength(record.encodedBody);
+    const decision = admissionDecision(
+        categoryUsage(category, record.id),
+        bytes,
+        getCapacityPolicy().budgets[category],
+    );
+    if (decision === "admit") {
+        return true;
+    }
+    recordCapacityRefusal(category, bytes, decision === "refuse-full");
+    return false;
+}
+
+/**
+ * Register a record in the mirror synchronously, then admit and persist it.
+ * A full category budget refuses the write (`refused`); a storage failure
+ * moves it to the bounded in-memory fallback and degrades health.
  */
 export async function enqueueRecord(
     record: OutboxRecord,
-): Promise<"persisted" | "memory" | "dropped"> {
+): Promise<"persisted" | "memory" | "dropped" | "refused" | "acknowledged"> {
+    // Registered first so lifecycle handoff can see it before storage settles.
     mirror.set(record.id, record);
     persisting.add(record.id);
+    if (!hydrated) {
+        // Not counted toward capacity until its admission is decided, so
+        // concurrent cold-start records cannot refuse each other.
+        provisional.add(record.id);
+    }
     try {
-        await putOutboxRecord(record);
-        recordPersistenceOk();
-        return "persisted";
-    } catch {
-        recordPersistenceFailure();
-        memoryOnly.add(record.id);
-        enforceMemoryBound();
-        return memoryOnly.has(record.id) ? "memory" : "dropped";
+        if (provisional.has(record.id)) {
+            await hydrateOutbox();
+            provisional.delete(record.id);
+        }
+        // A handoff may have acknowledged, retried, or rejected the record
+        // while it waited; always persist the latest copy, never a stale one.
+        const latest = mirror.get(record.id);
+        if (!latest) {
+            return "acknowledged";
+        }
+        if (latest.status !== "rejected" && !admitOrRefuse(latest)) {
+            mirror.delete(record.id);
+            return "refused";
+        }
+        try {
+            await putOutboxRecord(latest);
+            recordPersistenceOk();
+            return "persisted";
+        } catch (error) {
+            recordPersistenceFailure(classifyStorageError(error));
+            memoryOnly.add(record.id);
+            enforceMemoryBound();
+            return memoryOnly.has(record.id) ? "memory" : "dropped";
+        }
     } finally {
+        provisional.delete(record.id);
         persisting.delete(record.id);
     }
 }
@@ -93,7 +204,8 @@ export async function enqueueRecord(
 export async function loadRecords(): Promise<OutboxRecord[]> {
     try {
         const stored = await listOutboxRecords();
-        recordPersistenceOk();
+        // A successful read says nothing about writes, so it must not clear a
+        // write failure such as a quota error; only a write or delete does.
         const next = new Map<string, OutboxRecord>();
         for (const record of stored) {
             next.set(record.id, record);
@@ -105,30 +217,65 @@ export async function loadRecords(): Promise<OutboxRecord[]> {
             }
         }
         mirror = next;
-    } catch {
-        recordPersistenceFailure();
+    } catch (error) {
+        recordPersistenceFailure(classifyStorageError(error));
     }
+    hydrated = true;
     return [...mirror.values()].sort(byCreatedAt);
+}
+
+/**
+ * Keep only the newest diagnostic rejected records. This is an explicit,
+ * counted retention policy for records the service permanently refused.
+ */
+async function pruneRejectedRecords(): Promise<void> {
+    const rejected = [...mirror.values()]
+        .filter((stored) => stored.status === "rejected")
+        .sort(
+            (a, b) =>
+                (a.rejection?.at ?? a.createdAt) -
+                (b.rejection?.at ?? b.createdAt),
+        );
+    const excess = rejected.length - MAX_REJECTED_DIAGNOSTIC_RECORDS;
+    if (excess <= 0) {
+        return;
+    }
+    const ids = rejected.slice(0, excess).map((stored) => stored.id);
+    recordPurgedRejectedRecords(ids.length);
+    await removeRecords(ids);
 }
 
 /** Persist updated retry metadata; the encoded body never changes. */
 export async function saveRecord(record: OutboxRecord): Promise<void> {
     mirror.set(record.id, record);
-    if (memoryOnly.has(record.id)) {
+    if (record.status === "rejected") {
+        // A rejected record no longer occupies its category budget.
+        clearCapacityBlock(categoryOf(record));
+    }
+    if (memoryOnly.has(record.id) || provisional.has(record.id)) {
+        // A record still being admitted is written, with these updates, by its
+        // pending `enqueueRecord`; writing here would bypass admission.
         return;
     }
     try {
         await putOutboxRecord(record);
         recordPersistenceOk();
-    } catch {
-        recordPersistenceFailure();
+    } catch (error) {
+        recordPersistenceFailure(classifyStorageError(error));
+    }
+    if (record.status === "rejected") {
+        await pruneRejectedRecords();
     }
 }
 
-/** Delete exactly the acknowledged records. */
+/** Delete exactly the acknowledged records; freed capacity resumes writes. */
 export async function removeRecords(ids: string[]): Promise<void> {
     const durableIds = ids.filter((id) => !memoryOnly.has(id));
     for (const id of ids) {
+        const stored = mirror.get(id);
+        if (stored) {
+            clearCapacityBlock(categoryOf(stored));
+        }
         mirror.delete(id);
         memoryOnly.delete(id);
     }
@@ -138,8 +285,8 @@ export async function removeRecords(ids: string[]): Promise<void> {
     try {
         await deleteOutboxRecords(durableIds);
         recordPersistenceOk();
-    } catch {
-        recordPersistenceFailure();
+    } catch (error) {
+        recordPersistenceFailure(classifyStorageError(error));
     }
 }
 
@@ -156,14 +303,19 @@ export function queueStats(): QueueStats {
         pendingBytes: 0,
         rejectedRecords: 0,
         memoryFallbackRecords: memoryOnly.size,
+        usage: emptyUsageByCategory(),
     };
     for (const record of mirror.values()) {
         if (record.status === "rejected") {
             stats.rejectedRecords += 1;
             continue;
         }
+        const bytes = byteLength(record.encodedBody);
         stats.pendingRecords += 1;
-        stats.pendingBytes += byteLength(record.encodedBody);
+        stats.pendingBytes += bytes;
+        if (countsTowardCapacity(record)) {
+            addToUsage(stats.usage[categoryOf(record)], bytes, record.createdAt);
+        }
     }
     return stats;
 }
@@ -177,4 +329,6 @@ export function resetOutboxQueueForTests(): void {
     mirror = new Map();
     memoryOnly.clear();
     persisting.clear();
+    hydrated = false;
+    hydration = undefined;
 }

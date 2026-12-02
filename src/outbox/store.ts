@@ -5,8 +5,47 @@ export interface OutboxRejection {
     at: number;
 }
 
+/** Independently budgeted kinds of durable telemetry. */
+export type OutboxCategory = "normal" | "error" | "replay";
+
+/** Why an IndexedDB operation failed, as observable by delivery health. */
+export type StorageFailureKind = "unavailable" | "quota-exceeded" | "error";
+
+/** IndexedDB cannot be opened (missing, blocked, or denied by the browser). */
+export class OutboxUnavailableError extends Error {
+    constructor(message: string, options?: { cause?: unknown }) {
+        super(message);
+        this.name = "OutboxUnavailableError";
+        if (options?.cause !== undefined) {
+            (this as { cause?: unknown }).cause = options.cause;
+        }
+    }
+}
+
+/** DOMException code of `QuotaExceededError` in legacy browsers. */
+const QUOTA_EXCEEDED_CODE = 22;
+
+export function classifyStorageError(error: unknown): StorageFailureKind {
+    if (error instanceof OutboxUnavailableError) {
+        return "unavailable";
+    }
+    const candidate = error as { name?: unknown; code?: unknown } | null;
+    if (
+        candidate?.name === "QuotaExceededError" ||
+        candidate?.code === QUOTA_EXCEEDED_CODE
+    ) {
+        return "quota-exceeded";
+    }
+    return "error";
+}
+
 export interface OutboxRecord {
     id: string;
+    /**
+     * Capacity category. Absent on records written by older SDK versions;
+     * those are inferred from `kind`.
+     */
+    category?: OutboxCategory | undefined;
     /** Immutable encoded envelope; resent byte-for-byte on every attempt. */
     encodedBody: string;
     createdAt: number;
@@ -40,13 +79,27 @@ function openDatabase(): Promise<IDBDatabase> {
 
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
         if (typeof indexedDB === "undefined") {
-            reject(new Error("IndexedDB is unavailable"));
+            reject(new OutboxUnavailableError("IndexedDB is unavailable"));
             return;
         }
 
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
+        let request: IDBOpenDBRequest;
+        try {
+            request = indexedDB.open(DB_NAME, DB_VERSION);
+        } catch (error) {
+            reject(
+                new OutboxUnavailableError("IndexedDB cannot be opened", {
+                    cause: error,
+                }),
+            );
+            return;
+        }
         request.onerror = () => {
-            reject(request.error ?? new Error("Failed to open outbox database"));
+            reject(
+                new OutboxUnavailableError("Failed to open outbox database", {
+                    cause: request.error,
+                }),
+            );
         };
         request.onupgradeneeded = () => {
             const database = request.result;
@@ -82,8 +135,43 @@ function runStoreRequest<T>(
     );
 }
 
+/**
+ * Run write requests and resolve only when the transaction has committed.
+ * Quota failures often surface at commit time, after every request already
+ * reported success.
+ */
+async function commitWrite(work: (store: IDBObjectStore) => void): Promise<void> {
+    const database = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+        try {
+            const transaction = database.transaction(STORE_NAME, "readwrite");
+            // A failing request bubbles an `error` event before the transaction
+            // aborts, and `transaction.error` is only set at abort time. Keep
+            // the request's error and settle on `abort` so a QuotaExceededError
+            // is never replaced by a generic failure.
+            let requestError: unknown;
+            transaction.oncomplete = () => resolve();
+            transaction.onerror = (event) => {
+                requestError = (event.target as IDBRequest | null)?.error;
+            };
+            transaction.onabort = () => {
+                reject(
+                    transaction.error ??
+                        requestError ??
+                        new Error("Outbox write aborted"),
+                );
+            };
+            work(transaction.objectStore(STORE_NAME));
+        } catch (error) {
+            reject(error);
+        }
+    });
+}
+
 export async function putOutboxRecord(record: OutboxRecord): Promise<void> {
-    await runStoreRequest("readwrite", (store) => store.put(record));
+    await commitWrite((store) => {
+        store.put(record);
+    });
 }
 
 export async function listOutboxRecords(): Promise<OutboxRecord[]> {
@@ -99,14 +187,7 @@ export async function deleteOutboxRecords(ids: string[]): Promise<void> {
         return;
     }
 
-    const database = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-        const transaction = database.transaction(STORE_NAME, "readwrite");
-        const store = transaction.objectStore(STORE_NAME);
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = () => {
-            reject(transaction.error ?? new Error("Outbox delete failed"));
-        };
+    await commitWrite((store) => {
         for (const id of ids) {
             store.delete(id);
         }

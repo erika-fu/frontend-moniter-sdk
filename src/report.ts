@@ -12,13 +12,30 @@ import { resetDeliveryHealthForTests } from "./outbox/health.js";
 import {
     enqueueRecord,
     getDeliveryHealth,
+    hydrateOutbox,
     pendingSnapshot,
     resetOutboxQueueForTests,
 } from "./outbox/queue.js";
-import type { OutboxRecord } from "./outbox/store.js";
+import {
+    requestStoragePersistence,
+    resetStoragePersistenceForTests,
+} from "./outbox/persistence.js";
+import type { OutboxCategory, OutboxRecord } from "./outbox/store.js";
 
 export { getDeliveryHealth };
-export type { DeliveryHealth } from "./outbox/health.js";
+export type {
+    DeliveryHealth,
+    DeliveryState,
+    StoragePersistence,
+} from "./outbox/health.js";
+export type {
+    CategoryBudget,
+    CategoryCapacity,
+    CategoryState,
+    CategoryWarning,
+    OutboxCapacityOptions,
+} from "./outbox/capacity.js";
+export type { OutboxCategory } from "./outbox/store.js";
 
 export {
     getReportConfig,
@@ -295,8 +312,9 @@ function sealReplayStage(replayId: string): boolean {
         const record: OutboxRecord = {
             id: envelope.id,
             encodedBody: JSON.stringify(envelope),
-            createdAt: Date.now(),
+            createdAt: nextCreatedAt(),
             kind: "replay-chunk",
+            category: "replay",
         };
         void enqueueRecord(record);
         return true;
@@ -534,30 +552,63 @@ export interface FlushOptions {
     ignoreBackoff?: boolean | undefined;
 }
 
+let lastCreatedAt = 0;
+
 /**
- * Snapshot staged reports into one immutable envelope record and clear
- * staging synchronously, so concurrent reports are neither wiped nor merged.
+ * Strictly increasing record timestamp. Records created in the same
+ * millisecond would otherwise tie and be delivered in the order of their
+ * random ids instead of the order they were sealed.
  */
-function stageBatchRecord(): OutboxRecord | undefined {
-    const batch = getCache();
-    if (batch.length === 0) {
+function nextCreatedAt(): number {
+    lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
+    return lastCreatedAt;
+}
+
+function isErrorReport(item: unknown): boolean {
+    return (item as { type?: unknown } | null)?.type === "error";
+}
+
+function createBatchRecord(
+    items: unknown[],
+    category: OutboxCategory,
+): OutboxRecord | undefined {
+    if (items.length === 0) {
         return undefined;
     }
-
     try {
-        const envelope = createEnvelope(batch);
-        const record: OutboxRecord = {
+        const envelope = createEnvelope(items);
+        return {
             id: envelope.id,
             encodedBody: JSON.stringify(envelope),
-            createdAt: Date.now(),
+            createdAt: nextCreatedAt(),
+            category,
         };
-        clearCache();
-        return record;
     } catch {
         // A batch that cannot be serialized can never be delivered.
-        clearCache();
         return undefined;
     }
+}
+
+/**
+ * Snapshot staged reports into immutable envelope records and clear staging
+ * synchronously, so concurrent reports are neither wiped nor merged. Error
+ * reports are enveloped apart from other reports, so the reserved error
+ * Outbox budget never carries (or is consumed by) behavior and performance
+ * data. A batch without errors still becomes exactly one envelope.
+ */
+function stageBatchRecords(): OutboxRecord[] {
+    const batch = getCache();
+    clearCache();
+    if (batch.length === 0) {
+        return [];
+    }
+
+    const errors = batch.filter(isErrorReport);
+    const others = batch.filter((item) => !isErrorReport(item));
+    return [
+        createBatchRecord(others, "normal"),
+        createBatchRecord(errors, "error"),
+    ].filter((record): record is OutboxRecord => record !== undefined);
 }
 
 async function persistAndDeliverStagedBatch(
@@ -573,16 +624,17 @@ async function persistAndDeliverStagedBatch(
         return flushQueueBestEffort();
     }
 
-    const record = stageBatchRecord();
-    if (record) {
-        // Storage failure falls back to bounded memory and degrades health.
+    const records = stageBatchRecords();
+    for (const record of records) {
+        // A full budget refuses the write and is counted in delivery health;
+        // a storage failure falls back to bounded memory and degrades health.
         await enqueueRecord(record);
     }
 
     const outcomes = await deliverPendingOutbox(config.url, {
         ignoreBackoff: options.ignoreBackoff === true,
     });
-    return record !== undefined || outcomes.length > 0;
+    return records.length > 0 || outcomes.length > 0;
 }
 
 /**
@@ -697,8 +749,7 @@ function flushForLifecycle(): void {
 
     // Persist open Replay chunks, but never hand them to Beacon/keepalive.
     sealReplayChunks({ deliver: false });
-    const record = stageBatchRecord();
-    if (record) {
+    for (const record of stageBatchRecords()) {
         // Registers in the synchronous mirror before the IndexedDB write.
         void enqueueRecord(record);
     }
@@ -714,6 +765,11 @@ function resumeDelivery(options: FlushOptions = {}): void {
 }
 
 function installLifecycleFlush(): void {
+    if (config.url && !config.isImageUpload) {
+        // Read persisted records early so capacity is known, and the first
+        // write does not wait on storage (e.g. during a pagehide handoff).
+        void hydrateOutbox();
+    }
     if (
         typeof window === "undefined" ||
         typeof window.addEventListener !== "function" ||
@@ -751,6 +807,10 @@ export function startOutboxDelivery(): void {
         return;
     }
     installLifecycleFlush();
+    if (!config.isImageUpload) {
+        // Outcome is observable as `getDeliveryHealth().storagePersistence`.
+        void requestStoragePersistence();
+    }
     resumeDelivery();
 }
 
@@ -773,6 +833,8 @@ export function resetDeliveryRuntimeForTests(): void {
     resetOutboxQueueForTests();
     resetDeliveryHealthForTests();
     resetLifecycleHandoffForTests();
+    resetStoragePersistenceForTests();
+    lastCreatedAt = 0;
 }
 
 /**
