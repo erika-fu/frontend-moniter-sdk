@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetReportConfig, setConfig } from "../src/config.js";
 import {
   observeXHR,
   stopObserveXHR,
@@ -50,6 +51,7 @@ class XMLHttpRequestMock {
 describe("observeXHR", () => {
   afterEach(() => {
     stopObserveXHR();
+    resetReportConfig();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -164,6 +166,43 @@ describe("observeXHR", () => {
     expect(
       (request as unknown as XMLHttpRequestMock).listeners.get("loadend"),
     ).toHaveLength(0);
+  });
+
+  it("does not report axios or XHR calls to the SDK upload endpoint", () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const onReport = vi.fn<(data: XHRReportData) => void>();
+    const reportUrl = "http://localhost:9800/api/v1/reportData";
+
+    setConfig({ url: reportUrl });
+    vi.stubGlobal("XMLHttpRequest", XMLHttpRequestMock);
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost:4173/" },
+    });
+
+    observeXHR(onReport);
+
+    const upload = new XMLHttpRequest();
+    upload.open("POST", reportUrl);
+    upload.send('{"id":"report"}');
+    Object.assign(upload, { status: 202 });
+    (upload as unknown as XMLHttpRequestMock).dispatch("loadend");
+
+    const business = new XMLHttpRequest();
+    business.open("GET", "http://localhost:9800/api/orders");
+    business.send();
+    Object.assign(business, { status: 200 });
+    (business as unknown as XMLHttpRequestMock).dispatch("loadend");
+
+    expect(onReport).toHaveBeenCalledTimes(1);
+    expect(onReport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: "http://localhost:9800/api/orders",
+        subType: "xhr",
+      }),
+    );
+    expect(
+      (upload as unknown as XMLHttpRequestMock).listeners.has("loadend"),
+    ).toBe(false);
   });
 
   it("does nothing when XMLHttpRequest is unavailable", () => {

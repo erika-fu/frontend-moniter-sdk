@@ -1,4 +1,5 @@
 import { dispatchReport } from "../report.js";
+import { isSdkUpload } from "./isSdkUpload.js";
 
 /**
  * Fetch 请求性能上报数据。
@@ -59,7 +60,8 @@ function reportFetch(reportData: FetchReportData): void {
 /**
  * 监听通过 window.fetch 发起的请求。
  *
- * 成功响应和网络异常都会产生性能数据。重复调用只会更新上报回调，
+ * 成功响应和网络异常都会产生性能数据。打到上报地址的请求不采集，
+ * 避免上报自己再触发一条性能上报。重复调用只会更新上报回调，
  * 不会重复包装 fetch。
  */
 export function observeFetch(onReport?: FetchReportHandler): void {
@@ -94,35 +96,39 @@ export function observeFetch(onReport?: FetchReportHandler): void {
             );
             const endTime = Date.now();
 
-            reportFetch({
-                status: response.status,
-                duration: endTime - startTime,
-                startTime,
-                endTime,
-                url,
-                method,
-                type: "performance",
-                subType: "fetch",
-                success: response.ok,
-                pageUrl: window.location.href,
-            });
+            if (!isSdkUpload(url)) {
+                reportFetch({
+                    status: response.status,
+                    duration: endTime - startTime,
+                    startTime,
+                    endTime,
+                    url,
+                    method,
+                    type: "performance",
+                    subType: "fetch",
+                    success: response.ok,
+                    pageUrl: window.location.href,
+                });
+            }
 
             return response;
         } catch (error) {
             const endTime = Date.now();
 
-            reportFetch({
-                status: 0,
-                duration: endTime - startTime,
-                startTime,
-                endTime,
-                url,
-                method,
-                type: "performance",
-                subType: "fetch",
-                success: false,
-                pageUrl: window.location.href,
-            });
+            if (!isSdkUpload(url)) {
+                reportFetch({
+                    status: 0,
+                    duration: endTime - startTime,
+                    startTime,
+                    endTime,
+                    url,
+                    method,
+                    type: "performance",
+                    subType: "fetch",
+                    success: false,
+                    pageUrl: window.location.href,
+                });
+            }
 
             throw error;
         }

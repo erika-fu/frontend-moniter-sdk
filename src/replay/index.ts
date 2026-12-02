@@ -6,11 +6,12 @@ import {
 import { dispatchReplayBatch, sealReplayChunks } from "../report.js";
 
 const DEFAULT_MAX_REPLAY_EVENTS = 1000;
-const DEFAULT_PRE_ERROR_DURATION = 60_000;
-const DEFAULT_POST_ERROR_DURATION = 5 * 60 * 1000;
-const DEFAULT_POST_ERROR_IDLE_TIMEOUT = 30_000;
+const DEFAULT_PRE_ERROR_DURATION = 30_000;
+const DEFAULT_POST_ERROR_DURATION = 3 * 60 * 1000;
+const DEFAULT_POST_ERROR_IDLE_TIMEOUT = 120_000;
 const MAX_REPLAY_BYTES = 5 * 1024 * 1024;
 const FULL_SNAPSHOT_EVENT_TYPE = 2;
+const META_EVENT_TYPE = 4;
 
 export interface ReplaySession {
     /** 当前可独立播放片段的兼容 id，等同于 replayId。 */
@@ -41,19 +42,19 @@ export interface ReplayMonitoringOptions {
     onReport?: ReplayReportHandler;
     /** 兼容旧配置：回放缓冲最多保留的 rrweb 事件数，默认 100。 */
     bufferSize?: number;
-    /** 错误前按事件时间保留的毫秒数，默认 60000。 */
+    /** 错误前按事件时间保留的毫秒数，默认 30000。 */
     preErrorDuration?: number;
     /** 回放片段最多保留的事件数，默认 1000；提供 bufferSize 时兼容其值。 */
     maxReplayEvents?: number;
     /** 回放片段最多保留的 JSON 字节数，默认 5 MiB。 */
     maxReplayBytes?: number;
     /**
-     * 异常后最长继续录制的毫秒数，默认 5 分钟。
+     * 异常后最长继续录制的毫秒数，默认 3 分钟。
      * 设为 0 时立即上报当前片段并开始下一段缓冲。
      */
     postErrorDuration?: number;
     /**
-     * 异常后无新事件时结束继续录制的空闲毫秒数，默认 30 秒。
+     * 异常后无新事件时结束继续录制的空闲毫秒数，默认 120 秒。
      * 仅在 `postErrorDuration > 0` 时生效。
      */
     postErrorIdleTimeout?: number;
@@ -145,6 +146,15 @@ function normalizePostErrorDuration(value: number | undefined): number {
 
 function normalizePostErrorIdleTimeout(value: number | undefined): number {
     return normalizeDuration(value, DEFAULT_POST_ERROR_IDLE_TIMEOUT);
+}
+
+/** 把片段时钟锚到最近一次 checkout，使 replayOffset / 时长从可播放窗口起算。 */
+function reanchorSessionClock(timestamp: number): void {
+    if (!session) {
+        return;
+    }
+    session.startedAt = timestamp;
+    session.startTime = getNow();
 }
 
 function clearContinuationTimers(): void {
@@ -472,13 +482,45 @@ function startReplaySession(): void {
                 event,
                 ...(isCheckout ? { isCheckout: true } : {}),
             };
+            // Checkout Meta：缓冲模式下开启新的可播放窗口；错误后继续录则直接上报，不重锚已冲刷时间轴。
+            if (isCheckout && event.type === META_EVENT_TYPE) {
+                if (
+                    continuationActive ||
+                    initialSegmentFlushed ||
+                    frozenPreErrorEvents ||
+                    immediateRotatePending
+                ) {
+                    emitPostErrorEvent(currentSession, bufferedEvent);
+                    return;
+                }
+                bootstrapEvents = [bufferedEvent];
+                snapshot = undefined;
+                clearReplayEvents();
+                reanchorSessionClock(event.timestamp);
+                return;
+            }
             if (event.type === FULL_SNAPSHOT_EVENT_TYPE) {
                 snapshot = bufferedEvent;
                 clearReplayEvents();
                 if (
-                    pendingSnapshotFlush ||
-                    (continuationActive && !initialSegmentFlushed && !immediateRotatePending)
+                    continuationActive ||
+                    initialSegmentFlushed ||
+                    immediateRotatePending
                 ) {
+                    if (initialSegmentFlushed || immediateRotatePending) {
+                        emitPostErrorEvent(currentSession, bufferedEvent);
+                    } else if (pendingSnapshotFlush) {
+                        handleSnapshotReady(
+                            currentSession.sessionId,
+                            currentSession.replayId,
+                        );
+                    }
+                    return;
+                }
+                if (isCheckout && bootstrapEvents.length === 0) {
+                    reanchorSessionClock(event.timestamp);
+                }
+                if (pendingSnapshotFlush) {
                     handleSnapshotReady(
                         currentSession.sessionId,
                         currentSession.replayId,
@@ -507,6 +549,8 @@ function startReplaySession(): void {
             mouseInteraction: true,
             mousemove: true,
         },
+        // 与错误前窗口对齐，保证缓冲区内始终有可独立播放的 FullSnapshot。
+        ...(preErrorDuration > 0 ? { checkoutEveryNms: preErrorDuration } : {}),
     };
 
     try {

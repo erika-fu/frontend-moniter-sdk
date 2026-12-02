@@ -1,4 +1,5 @@
 import { dispatchReport } from "../report.js";
+import { isSdkUpload } from "./isSdkUpload.js";
 
 /**
  * XHR 请求性能上报数据。
@@ -44,7 +45,8 @@ let reportHandler: XHRReportHandler | undefined;
  * 监听通过 XMLHttpRequest 发起的请求。
  *
  * 浏览器环境中的 axios 默认使用 XMLHttpRequest，因此也会被该监听器
- * 采集。重复调用只会更新上报回调，不会重复包装原型方法。
+ * 采集。打到上报地址的请求（包括 axios 发往上报地址的请求）不采集。
+ * 重复调用只会更新上报回调，不会重复包装原型方法。
  */
 export function observeXHR(onReport?: XHRReportHandler): void {
     if (typeof XMLHttpRequest === "undefined") {
@@ -86,6 +88,13 @@ export function observeXHR(onReport?: XHRReportHandler): void {
         this: XMLHttpRequest,
         ...args: Parameters<XMLHttpRequest["send"]>
     ): void {
+        const metadata = requestMetadata.get(this);
+        if (isSdkUpload(metadata?.url ?? "")) {
+            requestMetadata.delete(this);
+            Reflect.apply(send, this, args);
+            return;
+        }
+
         const startTime = Date.now();
         let completed = false;
 

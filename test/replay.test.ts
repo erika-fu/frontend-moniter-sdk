@@ -32,6 +32,19 @@ describe("observeReplay", () => {
         expect(getReplaySession()).toBeUndefined();
     });
 
+    it("records with the default pre/post error windows and a matching checkout interval", () => {
+        record.mockReturnValue(vi.fn());
+        vi.stubGlobal("window", {});
+
+        observeReplay();
+
+        expect(record).toHaveBeenCalledWith(
+            expect.objectContaining({
+                checkoutEveryNms: 30_000,
+            }),
+        );
+    });
+
     it("buffers rrweb events until an error flushes the session", () => {
         const onReport = vi.fn();
         const stop = vi.fn();
@@ -54,6 +67,7 @@ describe("observeReplay", () => {
                 maskAllInputs: true,
                 blockClass: "monitor-block",
                 blockSelector: "[data-monitor-mask]",
+                checkoutEveryNms: 30_000,
                 sampling: {
                     mouseInteraction: true,
                     mousemove: true,
@@ -178,6 +192,77 @@ describe("observeReplay", () => {
             replay.startedAt - 50,
             replay.startedAt,
         ]);
+        expect(record).toHaveBeenCalledWith(
+            expect.objectContaining({ checkoutEveryNms: 100 }),
+        );
+    });
+
+    it("waits for the checkout full snapshot before flushing after a checkout meta", () => {
+        vi.useFakeTimers();
+        const onReport = vi.fn();
+        let emit: ((event: eventWithTime, isCheckout?: boolean) => void) | undefined;
+        record.mockImplementation((options) => {
+            emit = options.emit;
+            return vi.fn();
+        });
+        vi.stubGlobal("window", {});
+
+        observeReplay({ onReport, preErrorDuration: 30_000, postErrorDuration: 0 });
+        const replay = getReplaySession()!;
+        const openedAt = replay.startedAt;
+        emit?.({ type: 4, timestamp: openedAt, data: { href: "/open" } } as unknown as eventWithTime);
+        emit?.({ type: 2, timestamp: openedAt + 1, data: { page: "open" } } as unknown as eventWithTime);
+
+        const checkoutAt = openedAt + 90_000;
+        emit?.({ type: 4, timestamp: checkoutAt, data: { href: "/recent" } } as unknown as eventWithTime, true);
+        flushReplayOnError();
+        expect(onReport).not.toHaveBeenCalled();
+
+        emit?.({ type: 2, timestamp: checkoutAt + 1, data: { page: "recent" } } as unknown as eventWithTime, true);
+        emit?.({ type: 3, timestamp: checkoutAt + 5, data: { value: "recent" } } as unknown as eventWithTime);
+        vi.runAllTimers();
+
+        expect(onReport.mock.calls.map(([report]) => report.event)).toEqual([
+            { type: 4, timestamp: checkoutAt, data: { href: "/recent" } },
+            { type: 2, timestamp: checkoutAt + 1, data: { page: "recent" } },
+            { type: 3, timestamp: checkoutAt + 5, data: { value: "recent" } },
+        ]);
+    });
+
+    it("starts the flushed timeline from the latest checkout instead of page open", () => {
+        const onReport = vi.fn();
+        let emit: ((event: eventWithTime, isCheckout?: boolean) => void) | undefined;
+        let now = 10;
+        record.mockImplementation((options) => {
+            emit = options.emit;
+            return vi.fn();
+        });
+        vi.stubGlobal("window", {});
+        vi.stubGlobal("performance", { now: () => now });
+
+        observeReplay({ onReport, preErrorDuration: 30_000, postErrorDuration: 0 });
+        const replay = getReplaySession()!;
+        const openedAt = replay.startedAt;
+        emit?.({ type: 4, timestamp: openedAt, data: { href: "/open" } } as unknown as eventWithTime);
+        emit?.({ type: 2, timestamp: openedAt + 1, data: { page: "open" } } as unknown as eventWithTime);
+        emit?.({ type: 3, timestamp: openedAt + 2, data: { value: "stale" } } as unknown as eventWithTime);
+
+        const checkoutAt = openedAt + 120_000;
+        now = 120_010;
+        emit?.({ type: 4, timestamp: checkoutAt, data: { href: "/recent" } } as unknown as eventWithTime, true);
+        emit?.({ type: 2, timestamp: checkoutAt + 1, data: { page: "recent" } } as unknown as eventWithTime, true);
+        emit?.({ type: 3, timestamp: checkoutAt + 20, data: { value: "recent" } } as unknown as eventWithTime);
+
+        expect(getReplaySession()?.startedAt).toBe(checkoutAt);
+
+        flushReplayOnError();
+
+        expect(onReport.mock.calls.map(([report]) => report.event)).toEqual([
+            { type: 4, timestamp: checkoutAt, data: { href: "/recent" } },
+            { type: 2, timestamp: checkoutAt + 1, data: { page: "recent" } },
+            { type: 3, timestamp: checkoutAt + 20, data: { value: "recent" } },
+        ]);
+        expect(onReport.mock.calls.map(([report]) => report.replayOffset)).toEqual([0, 1, 20]);
     });
 
     it("creates a seekable URL from replay error context", () => {
@@ -263,6 +348,69 @@ describe("observeReplay", () => {
                 ([report]) => report.sessionId === nextSession.sessionId,
             ),
         ).toBe(true);
+    });
+
+    it("streams checkout snapshots during post-error continuation without resetting offsets", () => {
+        vi.useFakeTimers();
+        const onReport = vi.fn();
+        let emit: ((event: eventWithTime, isCheckout?: boolean) => void) | undefined;
+        record.mockImplementation((options) => {
+            emit = options.emit;
+            return vi.fn();
+        });
+        vi.stubGlobal("window", {});
+
+        observeReplay({
+            onReport,
+            preErrorDuration: 30_000,
+            postErrorDuration: 60_000,
+            postErrorIdleTimeout: 60_000,
+        });
+        const session = getReplaySession()!;
+        const openedAt = session.startedAt;
+        emit?.({ type: 4, timestamp: openedAt, data: {} } as unknown as eventWithTime);
+        emit?.({ type: 2, timestamp: openedAt + 10, data: {} } as unknown as eventWithTime);
+        flushReplayOnError();
+        onReport.mockClear();
+
+        const checkoutAt = openedAt + 40_000;
+        emit?.({ type: 4, timestamp: checkoutAt, data: { href: "/after" } } as unknown as eventWithTime, true);
+        emit?.({ type: 2, timestamp: checkoutAt + 1, data: { page: "after" } } as unknown as eventWithTime, true);
+        emit?.({ type: 3, timestamp: checkoutAt + 5, data: { value: "after" } } as unknown as eventWithTime);
+
+        expect(getReplaySession()?.startedAt).toBe(openedAt);
+        expect(onReport.mock.calls.map(([report]) => report.event)).toEqual([
+            { type: 4, timestamp: checkoutAt, data: { href: "/after" } },
+            { type: 2, timestamp: checkoutAt + 1, data: { page: "after" } },
+            { type: 3, timestamp: checkoutAt + 5, data: { value: "after" } },
+        ]);
+        expect(onReport.mock.calls.map(([report]) => report.replayOffset)).toEqual([
+            40_000,
+            40_001,
+            40_005,
+        ]);
+    });
+
+    it("ends post-error continuation after the default idle window", () => {
+        vi.useFakeTimers();
+        const onReport = vi.fn();
+        let emit: ((event: eventWithTime, isCheckout?: boolean) => void) | undefined;
+        record.mockImplementation((options) => {
+            emit = options.emit;
+            return vi.fn();
+        });
+        vi.stubGlobal("window", {});
+
+        observeReplay({ onReport });
+        const session = getReplaySession()!;
+        emit?.({ type: 2, timestamp: session.startedAt, data: {} } as unknown as eventWithTime);
+        flushReplayOnError();
+
+        vi.advanceTimersByTime(119_999);
+        expect(getReplaySession()?.replayId).toBe(session.replayId);
+
+        vi.advanceTimersByTime(1);
+        expect(getReplaySession()?.replayId).not.toBe(session.replayId);
     });
 
     it("flushes the pre-error segment immediately and keeps recording afterward", () => {

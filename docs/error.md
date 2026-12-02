@@ -57,7 +57,7 @@ interface ResourceErrorReportData {
 
 需要区分资源加载失败和脚本执行异常：前者的事件目标是 `<script>` 元素，进入资源错误通道；脚本成功加载后抛出的异常则由 `window.onerror` 捕获，进入 JavaScript 异常通道。
 
-录屏运行时，所有浏览器和框架错误类型还会带上可选的 `replayId`、`sessionId` 和 `replayOffset`。错误先上报；具备完整 snapshot 后，错误前回放片段也会立即上报，随后在同一 `replayId` 下继续录制错误后事件（默认最长 5 分钟，空闲 30 秒结束，并受事件数/体积上限约束）。详见 [Replay 会话录屏](replay.md)。
+录屏运行时，所有浏览器和框架错误类型还会带上可选的 `replayId`、`sessionId` 和 `replayOffset`。错误先上报；具备完整 snapshot 后，错误前回放片段也会立即上报，随后在同一 `replayId` 下继续录制错误后事件（默认最长 3 分钟，空闲 120 秒结束，并受事件数/体积上限约束）。详见 [Replay 会话录屏](replay.md)。
 
 ## 3. JavaScript 异常
 

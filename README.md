@@ -145,16 +145,17 @@ SDK 批量发送报告，优先使用 `navigator.sendBeacon`，再回退到未�
 
 Session replay 基于 rrweb。默认遮蔽所有输入值，并屏蔽带 `monitor-block` class
 或 `data-monitor-mask` 属性的元素。事件先留在内存中，直到发生错误；随后 SDK
-立即上传错误前片段，并在同一 `replayId` 上继续录制（默认最长 5 分钟，或空闲
-30 秒），同时受 1000 事件 / 5 MiB 限制：
+立即上传错误前片段，并在同一 `replayId` 上继续录制（默认最长 3 分钟，或空闲
+120 秒），同时受 1000 事件 / 5 MiB 限制；错误前窗口默认 30 秒，并按该窗口做
+FullSnapshot checkout：
 
 ```ts
 frontendMonitor.replay({
   onReport: (event) => console.log(event),
   maskAllInputs: true,
-  preErrorDuration: 60_000,
-  postErrorDuration: 5 * 60 * 1000,
-  postErrorIdleTimeout: 30_000,
+  preErrorDuration: 30_000,
+  postErrorDuration: 3 * 60 * 1000,
+  postErrorIdleTimeout: 120_000,
 });
 ```
 

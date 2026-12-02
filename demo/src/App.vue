@@ -33,6 +33,9 @@ const viewFcpStatus = ref("");
 const viewLcpStatus = ref("");
 const keyContentStatus = ref("");
 const softNavStatus = ref("");
+const viewFcpStageHost = ref<HTMLElement | null>(null);
+const viewLcpStageHost = ref<HTMLElement | null>(null);
+const keyContentStageHost = ref<HTMLElement | null>(null);
 let activeViewFcpScenario: SkeletonToContentResult | undefined;
 let activeViewLcpScenario: ViewLargestContentfulPaintScenario | undefined;
 let activeKeyContentScenario: KeyContentPaintScenario | undefined;
@@ -72,8 +75,10 @@ onMounted(() => {
 });
 
 function runSoftNavScenario(): void {
-    activeViewFcpScenario?.dispose();
-    activeViewFcpScenario = undefined;
+    disposePaintStages();
+    viewFcpStatus.value = "";
+    viewLcpStatus.value = "";
+    keyContentStatus.value = "";
     const support = runSoftNavigationViewPaintScenario();
     softNavStatus.value = support.supported
         ? "已提交 soft-navigation Page View，并观察原生 soft-navigation 条目。选中来源为 soft-navigation（若浏览器产出条目）；与 fallback 样本默认分开查看。"
@@ -88,16 +93,31 @@ function acknowledgeUnmarkedClick(): void {
     unmarkedComparisonMessage.value = "未标记对照已执行";
 }
 
+function disposePaintStages(): void {
+    activeViewFcpScenario?.dispose();
+    activeViewLcpScenario?.dispose();
+    activeKeyContentScenario?.dispose();
+    activeViewFcpScenario = undefined;
+    activeViewLcpScenario = undefined;
+    activeKeyContentScenario = undefined;
+}
+
 function runViewFcpScenario(
     mode: "declared-content" | "application-mark",
 ): void {
     stopSoftNavigationViewPaintDemo();
-    activeViewFcpScenario?.dispose();
+    disposePaintStages();
+    viewLcpStatus.value = "";
+    keyContentStatus.value = "";
     viewFcpStatus.value =
         mode === "declared-content"
             ? "已提交 Page View，正在展示 skeleton…"
             : "已提交 Page View，等待应用 mark…";
-    activeViewFcpScenario = runSkeletonToContentScenario(mode, 600);
+    activeViewFcpScenario = runSkeletonToContentScenario(
+        mode,
+        600,
+        viewFcpStageHost.value,
+    );
     window.setTimeout(() => {
         if (activeViewFcpScenario?.phase === "content") {
             viewFcpStatus.value =
@@ -109,12 +129,15 @@ function runViewFcpScenario(
 }
 
 function runViewLcpScenario(): void {
-    activeViewLcpScenario?.dispose();
+    disposePaintStages();
+    viewFcpStatus.value = "";
+    keyContentStatus.value = "";
     viewLcpStatus.value =
         "已展示小候选。更大的广告被排除，候选替换前不会上报。";
     activeViewLcpScenario = runViewLargestContentfulPaintScenario({
         replacementDelay: 700,
         timeout: 8_000,
+        mount: viewLcpStageHost.value,
     });
     window.setTimeout(() => {
         if (activeViewLcpScenario?.phase === "replaced") {
@@ -125,12 +148,15 @@ function runViewLcpScenario(): void {
 }
 
 function runKeyContentScenario(): void {
-    activeKeyContentScenario?.dispose();
+    disposePaintStages();
+    viewFcpStatus.value = "";
+    viewLcpStatus.value = "";
     keyContentStatus.value =
         "已展示更大的视觉区域。等待更小的任务关键价格出现…";
     activeKeyContentScenario = runKeyContentPaintScenario({
         keyDelay: 600,
         keyContentName: "product-price",
+        mount: keyContentStageHost.value,
     });
     window.setTimeout(() => {
         if (activeKeyContentScenario?.phase === "key-ready") {
@@ -309,6 +335,7 @@ function runKeyContentScenario(): void {
                 <p v-if="viewFcpStatus" class="section-note" role="status">
                     {{ viewFcpStatus }}
                 </p>
+                <div ref="viewFcpStageHost" class="demo-paint-stage-host" />
             </section>
 
             <section class="scenario-section" aria-labelledby="view-lcp-title">
@@ -334,6 +361,7 @@ function runKeyContentScenario(): void {
                 <p v-if="viewLcpStatus" class="section-note" role="status">
                     {{ viewLcpStatus }}
                 </p>
+                <div ref="viewLcpStageHost" class="demo-paint-stage-host" />
             </section>
 
             <section class="scenario-section" aria-labelledby="key-content-title">
@@ -360,6 +388,7 @@ function runKeyContentScenario(): void {
                 <p v-if="keyContentStatus" class="section-note" role="status">
                     {{ keyContentStatus }}
                 </p>
+                <div ref="keyContentStageHost" class="demo-paint-stage-host" />
             </section>
 
             <section class="scenario-section" aria-labelledby="network-title">

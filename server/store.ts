@@ -356,6 +356,8 @@ export class SQLiteReportStore {
                 user_id TEXT NOT NULL,
                 raw_json TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS envelopes_app_time
+                ON envelopes(app_id, timestamp DESC);
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 envelope_id TEXT NOT NULL REFERENCES envelopes(envelope_id),
@@ -1015,14 +1017,15 @@ export class SQLiteReportStore {
 
     apps(): Array<{ appId: string; projectName: string }> {
         return this.database.prepare(`
-            SELECT e.app_id AS appId, e.project_name AS projectName
-            FROM envelopes e
-            WHERE e.rowid = (
-                SELECT latest.rowid FROM envelopes latest
-                WHERE latest.app_id = e.app_id
-                ORDER BY latest.timestamp DESC, latest.rowid DESC
-                LIMIT 1
+            SELECT appId, projectName FROM (
+                SELECT app_id AS appId, project_name AS projectName,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY app_id
+                        ORDER BY timestamp DESC, rowid DESC
+                    ) AS rn
+                FROM envelopes
             )
+            WHERE rn = 1
             ORDER BY appId ASC
         `).all() as Array<{ appId: string; projectName: string }>;
     }

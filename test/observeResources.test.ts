@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetReportConfig, setConfig } from "../src/config.js";
 import { observeResources } from "../src/performance/observeResources.js";
 
 type ObserverCallback = ConstructorParameters<typeof PerformanceObserver>[0];
@@ -40,6 +41,7 @@ const resourceEntry = {
 
 describe("observeResources", () => {
   afterEach(() => {
+    resetReportConfig();
     vi.unstubAllGlobals();
     PerformanceObserverMock.callback = undefined;
     PerformanceObserverMock.instances = [];
@@ -92,6 +94,41 @@ describe("observeResources", () => {
       startTime: 10,
       pageUrl: "https://example.com/",
     });
+  });
+
+  it("skips resource entries for the SDK upload endpoint", () => {
+    const onReport = vi.fn();
+    const reportUrl = "http://localhost:9800/api/v1/reportData";
+    setConfig({ url: reportUrl });
+    vi.stubGlobal("PerformanceObserver", PerformanceObserverMock);
+    vi.stubGlobal("document", { readyState: "complete" });
+    vi.stubGlobal("window", {
+      location: { href: "http://localhost:4173/" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    observeResources(onReport);
+
+    const uploadEntry = {
+      ...resourceEntry,
+      name: `${reportUrl}?data=1`,
+      initiatorType: "xmlhttprequest",
+    } as PerformanceResourceTiming;
+    const list = {
+      getEntries: () => [uploadEntry, resourceEntry],
+      getEntriesByName: () => [uploadEntry, resourceEntry],
+      getEntriesByType: () => [uploadEntry, resourceEntry],
+    };
+    PerformanceObserverMock.callback?.(
+      list,
+      PerformanceObserverMock.instances[0] as unknown as PerformanceObserver,
+    );
+
+    expect(onReport).toHaveBeenCalledTimes(1);
+    expect(onReport).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "https://example.com/app.js" }),
+    );
   });
 
   it("waits for load and removes its event listener", () => {

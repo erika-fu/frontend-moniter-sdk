@@ -83,24 +83,24 @@ observeReplay({
   maskAllInputs: true,
   blockClass: "private-content",
   blockSelector: "[data-private], .secret",
-  preErrorDuration: 60_000,
+  preErrorDuration: 30_000,
   bufferSize: 100,
   maxReplayEvents: 1000,
   maxReplayBytes: 5 * 1024 * 1024,
-  postErrorDuration: 5 * 60 * 1000,
-  postErrorIdleTimeout: 30_000,
+  postErrorDuration: 3 * 60 * 1000,
+  postErrorIdleTimeout: 120_000,
 });
 ```
 
 | 参数 | 类型 | 默认值 | 作用 |
 | --- | --- | --- | --- |
 | `onReport` | `(data: ReplayEventReportData) => void` | 无 | 每条回放事件进入统一分发后调用 |
-| `preErrorDuration` | `number` | `60000` | 错误前按 rrweb 时间戳保留的毫秒数，最小为 0 |
+| `preErrorDuration` | `number` | `30000` | 错误前按 rrweb 时间戳保留的毫秒数，最小为 0；同时作为 `checkoutEveryNms`，保证窗口内有可播放 FullSnapshot |
 | `bufferSize` | `number` | `100` | 兼容旧配置；作为回放最大事件数的兜底上限 |
 | `maxReplayEvents` | `number` | `1000` | 单个回放片段最多保留/上报的事件数 |
 | `maxReplayBytes` | `number` | `5 MiB` | 单个回放片段最多保留/上报的 JSON 字节数 |
-| `postErrorDuration` | `number` | `300000` | 错误后最长继续录制的毫秒数；`0` 表示立即冲刷并轮换 |
-| `postErrorIdleTimeout` | `number` | `30000` | 错误后无新事件时结束继续录制的空闲毫秒数 |
+| `postErrorDuration` | `number` | `180000` | 错误后最长继续录制的毫秒数；`0` 表示立即冲刷并轮换 |
+| `postErrorIdleTimeout` | `number` | `120000` | 错误后无新事件时结束继续录制的空闲毫秒数 |
 | `maskAllInputs` | `boolean` | `true` | 是否脱敏所有输入值 |
 | `blockClass` | `string` | `"monitor-block"` | rrweb 屏蔽元素的 class |
 | `blockSelector` | `string` | `"[data-monitor-mask]"` | rrweb 屏蔽元素的选择器 |
@@ -124,10 +124,10 @@ observeReplay({
 平时事件只进内存、不上报。每来一条增量事件会：
 
 1. `push` 进 `buffer`；
-2. 按时间窗丢掉早于「最新事件时间 − `preErrorDuration`」的事件（默认 60 秒）；
+2. 按时间窗丢掉早于「最新事件时间 − `preErrorDuration`」的事件（默认 30 秒）；
 3. 再用 `maxReplayEvents` / `maxReplayBytes` 从队头继续裁，防止条数或体积撑爆。
 
-FullSnapshot 不进环形缓冲，单独保存在 `snapshot`；它之前的 Meta 等放在 `bootstrapEvents`。来到新的 FullSnapshot 时会清空增量缓冲，从新快照之后重开窗口。
+FullSnapshot 不进环形缓冲，单独保存在 `snapshot`；它之前的 Meta 等放在 `bootstrapEvents`。录制默认按 `preErrorDuration` 设置 `checkoutEveryNms`；缓冲模式下每次 checkout 会替换 Meta/`snapshot`、清空增量缓冲，并把片段时钟重锚到该窗口，避免时间轴从进页第一张快照起算。错误后继续录制期间若再触发 checkout，事件直接进入上报流，不再重锚已冲刷片段的时钟。
 
 ### 错误后：继续录与重新开始
 
@@ -135,8 +135,8 @@ FullSnapshot 不进环形缓冲，单独保存在 `snapshot`；它之前的 Meta
 
 满足下列任一条件后会**轮换片段**（`rotateSession`）：
 
-- 错误后空闲超时（默认 `postErrorIdleTimeout` 30 秒）；
-- 达到最长继续时长（默认 `postErrorDuration` 5 分钟）；
+- 错误后空闲超时（默认 `postErrorIdleTimeout` 120 秒）；
+- 达到最长继续时长（默认 `postErrorDuration` 3 分钟）；
 - 继续录触达事件数 / 体积上限；
 - `postErrorDuration: 0`（冲刷后立即轮换）。
 
@@ -429,7 +429,7 @@ replayOffset = max(0, now - session.startTime)
 
 回放事件自己携带的 `replayOffset` 用另一套时钟：`event.timestamp`（rrweb 墙钟）减 `session.startedAt`（`Date.now()`）。两者都表示「相对片段起点的偏移」，但时钟来源不同；错误定位以 error 上的 `performance.now()` 偏移为准。
 
-SDK 平时按 `preErrorDuration` 保留最近一段真实 rrweb 事件，并以 `maxReplayEvents`/`maxReplayBytes` 作为上限。错误报告立即进入统一分发；具备完整 snapshot 后，错误前片段也会立即上报。之后 SDK 在同一 `replayId` 下继续录制真实事件（默认最长 5 分钟，空闲 30 秒结束），并把错误后事件流式写入统一分发，因此播放器可以展示错误前后的上下文。不会伪造空白操作事件；页面空闲时回放时长仍以最后一个真实事件为准。`postErrorDuration: 0` 会在错误发生后立即冲刷已经具备完整快照的片段并轮换。
+SDK 平时按 `preErrorDuration` 保留最近一段真实 rrweb 事件，并以 `maxReplayEvents`/`maxReplayBytes` 作为上限；同时按该窗口做周期性 FullSnapshot checkout，使上报片段的时间轴从最近可播放快照起算。错误报告立即进入统一分发；具备完整 snapshot 后，错误前片段也会立即上报。之后 SDK 在同一 `replayId` 下继续录制真实事件（默认最长 3 分钟，空闲 120 秒结束），并把错误后事件流式写入统一分发，因此播放器可以展示错误前后的上下文。不会伪造空白操作事件；页面空闲时回放时长仍以最后一个真实事件为准。`postErrorDuration: 0` 会在错误发生后立即冲刷已经具备完整快照的片段并轮换。
 
 如果错误发生在 rrweb full snapshot 产生之前，SDK 会暂缓冲刷，不会上报只有 Meta/bootstrap 事件的不可播放片段；full snapshot 到达后再上报完整事件序列并开始继续录制。
 

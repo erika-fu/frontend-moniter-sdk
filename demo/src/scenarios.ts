@@ -179,9 +179,17 @@ export interface SkeletonToContentResult {
  * 2. 在声明内容区放入 skeleton（不应触发 VFCP）
  * 3. 延迟后替换为 `data-view-content`（declared-content）或调用 mark（application-mark）
  */
+function mountPaintStage(
+    root: HTMLElement,
+    mount?: HTMLElement | null,
+): void {
+    (mount ?? document.body).append(root);
+}
+
 export function runSkeletonToContentScenario(
     mode: "declared-content" | "application-mark" = "declared-content",
     delayMs = 400,
+    mount?: HTMLElement | null,
 ): SkeletonToContentResult {
     resetViewFirstContentfulPaint();
 
@@ -198,28 +206,47 @@ export function runSkeletonToContentScenario(
     window.location.hash = "#/scenario/delayed-content";
 
     const root = document.createElement("section");
+    root.className = "demo-paint-stage";
     root.setAttribute("data-view-fcp-root", "");
     root.setAttribute("aria-label", "delayed content scenario");
-    document.body.append(root);
+    mountPaintStage(root, mount);
+
+    const heading = document.createElement("div");
+    heading.className = "demo-paint-stage__header";
+    const kicker = document.createElement("p");
+    kicker.className = "demo-paint-stage__kicker";
+    kicker.textContent = "VIEW FCP STAGE";
+    const status = document.createElement("p");
+    status.className = "demo-paint-stage__status";
+    status.textContent = "正在展示 skeleton（不计为 VFCP）…";
+    heading.append(kicker, status);
+    root.append(heading);
+
+    const region = document.createElement("div");
+    region.className = "demo-paint-stage__region";
+    root.append(region);
 
     const skeleton = document.createElement("div");
+    skeleton.className = "demo-paint-block demo-paint-block--skeleton";
     skeleton.setAttribute("data-view-skeleton", "");
     skeleton.textContent = "Loading product…";
-    root.append(skeleton);
+    region.append(skeleton);
 
     if (mode === "declared-content") {
-        observeViewFirstContentfulPaint({ root });
+        observeViewFirstContentfulPaint({ root: region });
     }
 
     let phase: SkeletonToContentPhase = "skeleton";
     const timer = window.setTimeout(() => {
         skeleton.remove();
         const content = document.createElement("article");
+        content.className = "demo-paint-block demo-paint-block--content";
         content.textContent = "Product details ready";
         if (mode === "declared-content") {
             content.setAttribute("data-view-content", "");
         }
-        root.append(content);
+        region.append(content);
+        status.textContent = "真实内容已插入。";
         phase = "content";
         if (mode === "application-mark") {
             markViewFirstContentfulPaint();
@@ -255,6 +282,7 @@ export interface ViewLargestContentfulPaintScenario {
 export function runViewLargestContentfulPaintScenario(options?: {
     replacementDelay?: number;
     timeout?: number;
+    mount?: HTMLElement | null;
 }): ViewLargestContentfulPaintScenario {
     resetViewLargestContentfulPaint();
     const replacementDelay = options?.replacementDelay ?? 700;
@@ -273,33 +301,49 @@ export function runViewLargestContentfulPaintScenario(options?: {
     window.location.hash = "#/scenario/view-lcp";
 
     const root = document.createElement("section");
+    root.className = "demo-paint-stage";
     root.setAttribute("data-view-lcp-demo", "");
     root.setAttribute("aria-label", "view largest contentful paint scenario");
-    document.body.append(root);
+    mountPaintStage(root, options?.mount);
 
+    const heading = document.createElement("div");
+    heading.className = "demo-paint-stage__header";
+    const kicker = document.createElement("p");
+    kicker.className = "demo-paint-stage__kicker";
+    kicker.textContent = "VIEW LCP STAGE";
     const status = document.createElement("p");
+    status.className = "demo-paint-stage__status";
     status.setAttribute("data-view-lcp-status", "");
     status.textContent =
         "小候选已出现。更大的广告被排除，候选替换前不会上报。";
-    root.append(status);
+    heading.append(kicker, status);
+    root.append(heading);
 
     const region = document.createElement("div");
+    region.className = "demo-paint-stage__region demo-paint-stage__region--lcp";
     region.setAttribute("data-view-lcp-root", "");
     root.append(region);
 
+    const candidates = document.createElement("div");
+    candidates.className = "demo-paint-stage__candidates";
+    region.append(candidates);
+
     const small = document.createElement("p");
+    small.className = "demo-paint-block demo-paint-block--candidate";
     small.setAttribute("data-view-lcp-candidate", "small");
-    small.style.width = "120px";
-    small.style.height = "48px";
+    small.style.width = "140px";
+    small.style.height = "56px";
     small.textContent = "摘要";
-    region.append(small);
+    candidates.append(small);
 
     const advertising = document.createElement("aside");
+    advertising.className = "demo-paint-stage__ad";
     advertising.setAttribute("data-view-advertising", "");
     const excluded = document.createElement("p");
+    excluded.className = "demo-paint-block demo-paint-block--excluded";
     excluded.setAttribute("data-view-lcp-excluded", "");
-    excluded.style.width = "640px";
-    excluded.style.height = "360px";
+    excluded.style.width = "320px";
+    excluded.style.height = "180px";
     excluded.textContent = "更大的广告，默认不计入";
     advertising.append(excluded);
     region.append(advertising);
@@ -309,11 +353,12 @@ export function runViewLargestContentfulPaintScenario(options?: {
     let phase: ViewLargestContentfulPaintPhase = "small";
     const timer = window.setTimeout(() => {
         const large = document.createElement("p");
+        large.className = "demo-paint-block demo-paint-block--candidate is-large";
         large.setAttribute("data-view-lcp-candidate", "large");
-        large.style.width = "360px";
-        large.style.height = "200px";
+        large.style.width = "240px";
+        large.style.height = "120px";
         large.textContent = "主内容已替换为更大的候选";
-        region.append(large);
+        candidates.append(large);
         phase = "replaced";
         status.textContent =
             "更大的合格内容已替换候选。广告仍然更大，但不会成为候选。";
@@ -348,6 +393,7 @@ export interface KeyContentPaintScenario {
 export function runKeyContentPaintScenario(options?: {
     keyDelay?: number;
     keyContentName?: string;
+    mount?: HTMLElement | null;
 }): KeyContentPaintScenario {
     resetKeyContentPaint();
     const keyDelay = options?.keyDelay ?? 500;
@@ -366,24 +412,34 @@ export function runKeyContentPaintScenario(options?: {
     window.location.hash = "#/scenario/key-content";
 
     const root = document.createElement("section");
+    root.className = "demo-paint-stage";
     root.setAttribute("data-key-content-demo", "");
     root.setAttribute("aria-label", "key content paint scenario");
-    document.body.append(root);
+    mountPaintStage(root, options?.mount);
 
+    const heading = document.createElement("div");
+    heading.className = "demo-paint-stage__header";
+    const kicker = document.createElement("p");
+    kicker.className = "demo-paint-stage__kicker";
+    kicker.textContent = "KEY CONTENT STAGE";
     const status = document.createElement("p");
+    status.className = "demo-paint-stage__status";
     status.setAttribute("data-key-content-status", "");
     status.textContent =
         "已展示更大的视觉区域。任务关键的价格尚未出现，因此还没有 Key Content Paint。";
-    root.append(status);
+    heading.append(kicker, status);
+    root.append(heading);
 
     const region = document.createElement("div");
+    region.className = "demo-paint-stage__region demo-paint-stage__region--key";
     region.setAttribute("data-key-content-root", "");
     root.append(region);
 
     const visual = document.createElement("div");
+    visual.className = "demo-paint-block demo-paint-block--visual";
     visual.setAttribute("data-key-content-visual", "large");
-    visual.style.width = "640px";
-    visual.style.height = "320px";
+    visual.style.width = "320px";
+    visual.style.height = "160px";
     visual.textContent = "更大的商品主图（视觉最大，但不是任务关键）";
     region.append(visual);
 
@@ -392,10 +448,11 @@ export function runKeyContentPaintScenario(options?: {
     let phase: KeyContentPaintPhase = "visual-only";
     const timer = window.setTimeout(() => {
         const price = document.createElement("p");
+        price.className = "demo-paint-block demo-paint-block--key";
         price.setAttribute("data-key-content", keyContentName);
         price.setAttribute("data-key-content-critical", "");
         price.style.width = "120px";
-        price.style.height = "32px";
+        price.style.height = "36px";
         price.textContent = "¥199";
         region.append(price);
         phase = "key-ready";

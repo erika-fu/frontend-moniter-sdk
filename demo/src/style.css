@@ -181,6 +181,145 @@ main {
     margin-top: 22px;
 }
 
+/* Paint scenarios mount inline under the triggering section. */
+.demo-paint-stage-host:empty {
+    display: none;
+}
+
+.demo-paint-stage-host:not(:empty) {
+    margin-top: 16px;
+}
+
+.demo-paint-stage {
+    padding: 14px 16px 16px;
+    border: 1px solid #d5e0ec;
+    border-radius: 12px;
+    background: #f8fafc;
+}
+
+.demo-paint-stage__header {
+    display: grid;
+    gap: 4px;
+    margin-bottom: 12px;
+}
+
+.demo-paint-stage__kicker {
+    margin: 0;
+    color: #54708f;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+}
+
+.demo-paint-stage__status {
+    margin: 0;
+    color: #3f536b;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.demo-paint-stage__region {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: stretch;
+}
+
+.demo-paint-stage__region--lcp {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+}
+
+.demo-paint-stage__candidates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-content: flex-start;
+}
+
+.demo-paint-stage__ad {
+    margin: 0;
+}
+
+.demo-paint-block {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.35;
+    text-align: center;
+}
+
+.demo-paint-block--candidate {
+    border-color: #b7d0ef;
+    background: linear-gradient(180deg, #f4f8fd 0%, #e7f0fa 100%);
+    color: #285987;
+}
+
+.demo-paint-block--candidate.is-large {
+    border-color: #8fb6e4;
+    background: linear-gradient(180deg, #eaf3fc 0%, #d7e8f8 100%);
+}
+
+.demo-paint-block--excluded {
+    border-color: #e2c9a8;
+    border-style: dashed;
+    background:
+        repeating-linear-gradient(
+            -45deg,
+            #fff8ef,
+            #fff8ef 8px,
+            #f7ecd8 8px,
+            #f7ecd8 16px
+        );
+    color: #8a5a1d;
+}
+
+.demo-paint-block--visual {
+    border-color: #c5d0de;
+    background: linear-gradient(135deg, #edf2f7 0%, #d9e2ec 100%);
+    color: #4a5d73;
+}
+
+.demo-paint-block--key {
+    border-color: #9fd0b2;
+    background: linear-gradient(180deg, #eefaf2 0%, #d9f2e2 100%);
+    color: #287650;
+}
+
+.demo-paint-block--skeleton {
+    min-width: 220px;
+    min-height: 72px;
+    border-color: #d5dde7;
+    background: linear-gradient(90deg, #eef2f6 25%, #f7f9fb 50%, #eef2f6 75%);
+    background-size: 200% 100%;
+    color: #718096;
+    animation: demo-skeleton-shimmer 1.2s linear infinite;
+}
+
+.demo-paint-block--content {
+    min-width: 220px;
+    min-height: 72px;
+    border-color: #b7d0ef;
+    background: #f4f8fd;
+    color: #285987;
+}
+
+@keyframes demo-skeleton-shimmer {
+    from {
+        background-position: 200% 0;
+    }
+    to {
+        background-position: -200% 0;
+    }
+}
+
 @media (max-width: 720px) {
     .app-shell {
         width: min(100% - 24px, 1080px);
@@ -209,5 +348,13 @@ main {
 
     .scenario-grid button {
         width: 100%;
+    }
+
+    .demo-paint-stage {
+        padding: 12px;
+    }
+
+    .demo-paint-stage__region--lcp {
+        grid-template-columns: 1fr;
     }
 }

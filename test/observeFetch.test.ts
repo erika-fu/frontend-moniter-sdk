@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetReportConfig, setConfig } from "../src/config.js";
 import {
   observeFetch,
   stopObserveFetch,
@@ -8,6 +9,7 @@ import {
 describe("observeFetch", () => {
   afterEach(() => {
     stopObserveFetch();
+    resetReportConfig();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -127,6 +129,33 @@ describe("observeFetch", () => {
     stopObserveFetch();
 
     expect(window.fetch).toBe(originalFetch);
+  });
+
+  it("does not report the SDK upload endpoint", async () => {
+    const response = { status: 202, ok: true } as Response;
+    const originalFetch = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const onReport = vi.fn<(data: FetchReportData) => void>();
+    const reportUrl = "http://localhost:9800/api/v1/reportData";
+
+    setConfig({ url: reportUrl });
+    vi.stubGlobal("window", {
+      fetch: originalFetch,
+      location: { href: "http://localhost:4173/" },
+    });
+
+    observeFetch(onReport);
+
+    await window.fetch(reportUrl, { method: "POST" });
+    await window.fetch(`${reportUrl}?data=1`, { method: "GET" });
+    await window.fetch("http://localhost:9800/api/orders");
+
+    expect(onReport).toHaveBeenCalledTimes(1);
+    expect(onReport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: "http://localhost:9800/api/orders",
+        subType: "fetch",
+      }),
+    );
   });
 
   it("does nothing when fetch is unavailable", () => {

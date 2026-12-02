@@ -1,4 +1,5 @@
 import { dispatchReport } from "../report.js";
+import { isSdkUpload } from "./isSdkUpload.js";
 
 /**
  * 资源加载上报数据。
@@ -54,6 +55,10 @@ function observeLoadedResources(
             }
 
             const resourceEntry = entry as PerformanceResourceTiming;
+            if (isSdkUpload(resourceEntry.name)) {
+                continue;
+            }
+
             const reportData: ResourceLoadReportData = {
                 name: resourceEntry.name,
                 type: "performance",
