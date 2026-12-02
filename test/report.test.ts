@@ -13,6 +13,7 @@ import {
   getReportConfig,
   lazyReportBatch,
   report,
+  resetDeliveryRuntimeForTests,
   resetReportConfig,
   setConfig,
   subscribeReports,
@@ -22,12 +23,14 @@ describe("reporting", () => {
   beforeEach(async () => {
     resetReportConfig();
     clearReportQueue();
+    resetDeliveryRuntimeForTests();
     resetOutboxConnectionForTests();
     await clearOutboxForTests();
   });
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    resetDeliveryRuntimeForTests();
     resetOutboxConnectionForTests();
     await clearOutboxForTests();
   });
@@ -250,7 +253,7 @@ describe("reporting", () => {
     await flushReportQueueAsync();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    await flushReportQueueAsync();
+    await flushReportQueueAsync({ ignoreBackoff: true });
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)).data).toEqual([
       { sequence: 1 },
       { sequence: 2 },

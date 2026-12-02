@@ -396,7 +396,7 @@ Replay 采集
 - `flushReportQueue()`：包根命名 API，主动发送当前队列，不要求达到 `batchSize`。
 - `flushQueue()`：读取队列、调用 `report(batch)`，并根据返回值决定清空还是保留。
 - `clearReportQueue()`：直接清空待发送队列；当前未从包根导出。
-- `installLifecycleFlush()`：只为当前 `Window` 安装一次 `pagehide` 和 `visibilitychange` flush。
+- `installLifecycleFlush()`：只为当前 `Window` 安装一次 `pagehide`、`visibilitychange`、`online`、`pageshow` 触发器；隐藏/离开时只做不超过 48 KiB 的尽力交接，恢复前台/联网时重试 Outbox。
 - `serializedBytes(value)`：估算 Replay 单条数据的序列化字节数，辅助控制分块。
 
 **Envelope**
@@ -474,6 +474,24 @@ Replay 采集
 ### 浏览器交接 ≠ 采集端持久化
 
 `sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。普通 Behavior / Performance / Error 批次现已先写入 IndexedDB Outbox，再用前台 `fetch` 投递，仅在收到 `acceptedIds` 命名该 `id` 的确认后删除；Image 模式与 Replay 仍走尽力而为的旧传输。耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
+
+### 自动重试与生命周期交接
+
+SDK 对待投递的普通报告 Outbox 记录自动、透明地重试，无需业务调用：
+
+| 触发 | 行为 |
+| --- | --- |
+| `init()`（SDK 启动） | 恢复上次页面遗留的待投递记录 |
+| `online` | 立即重试，**忽略**客户端退避；服务端 `Retry-After` 仍然生效 |
+| `visibilitychange` → `visible` / `pageshow` | 重试已到期的记录 |
+| 退避/`Retry-After` 到期 | 单个定时器对最早到期记录触发重试 |
+
+- 可重试失败（网络错误、超时、`408`、`429`、`5xx`、缺失/不匹配的确认）使用有界指数退避并加抖动：第 *n* 次延迟在 `[ceil/2, ceil]` 内，`ceil = min(5 分钟, 1 秒 × 2^(n-1))`。服务端给出 `Retry-After`（秒或 HTTP 日期）时按其执行，最长 1 小时、最短 1 秒。
+- 永久拒绝（其他 `4xx`，以及没有确认能力的 `2xx` 旧接口）不再重试：记录标记为 `rejected` 并保留以便诊断，同时计入 `getDeliveryHealth().permanentRejections`。
+- `visibilitychange` → `hidden` 与 `pagehide` 只从待投递记录中按时间顺序挑选总计 **≤ 48 KiB** 的载荷，优先用 `fetch(..., { keepalive: true })`，不支持时用 `sendBeacon`。Beacon 返回 `true` 或 keepalive 已发出**都不会**删除记录；只有页面仍存活时收到有效 `acceptedIds` 确认才删除，否则下次前台重试。超出预算的记录和大型 Replay 留在 Outbox 等待前台投递。
+- IndexedDB 不可用或写入失败时，SDK 退化为**有界内存**尽力而为通道（最多 20 条 / 1 MiB，超出丢弃最旧并计数），并通过 `degraded: true` 明示不再具备耐久性。
+
+`getDeliveryHealth()` 返回：`pendingRecords`、`pendingBytes`、`rejectedRecords`、`retryCount`、`lastAckLatencyMs`、`permanentRejections`、`lastRejection`、`persistenceFailures`、`degraded`、`memoryFallbackRecords`、`droppedMemoryRecords`。
 
 ## 9. 最小配置
 
@@ -570,7 +588,7 @@ Ordinary behavior, performance, and error reports share one in-memory queue. The
 - document visibility changes to `hidden`;
 - a Replay batch forces a shared-queue flush.
 
-Lifecycle listeners are installed lazily on the first queued report and only once per `Window`. The SDK does not use `beforeunload`, periodically flush partial batches, persist the queue, or impose a general queue-size limit. A partial batch can therefore remain in memory until another report, an explicit flush, or a lifecycle event provides a trigger.
+Lifecycle listeners (`pagehide`, `visibilitychange`, `online`, `pageshow`) are installed by `init()` or lazily on the first queued report, once per `Window`. The SDK does not use `beforeunload` or periodically flush partial batches. Staged reports become durable Outbox records; see the retry and lifecycle section in §7. A partial batch can therefore remain in memory until another report, an explicit flush, or a lifecycle event provides a trigger.
 
 `flushReportQueue()` reports whether a non-empty queue was accepted by a transport. It is useful before application-controlled transitions where best-effort delivery should begin immediately.
 
@@ -608,6 +626,24 @@ Browser handoff is not collector persistence:
 - Only a versioned collector acknowledgement naming an envelope id permits durable Outbox deletion of that id.
 
 Normal Behavior, Performance, and Error batches are now persisted to an IndexedDB Outbox before foreground `fetch` delivery, and are deleted only after an acknowledgement whose `acceptedIds` names the envelope `id`. Image mode and Replay still use the legacy best-effort transport. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
+
+### Automatic retries and lifecycle handoff
+
+Pending normal-report Outbox records are retried transparently:
+
+| Trigger | Behaviour |
+| --- | --- |
+| `init()` (SDK startup) | Resumes records left pending by an earlier page load |
+| `online` | Retries immediately, **skipping** client backoff; server `Retry-After` still applies |
+| `visibilitychange` to `visible` / `pageshow` | Retries records whose delay has expired |
+| Backoff or `Retry-After` expiry | One timer fires for the earliest due record |
+
+- Retryable failures (network error, timeout, `408`, `429`, `5xx`, a missing or non-matching acknowledgement) use bounded exponential backoff with jitter: attempt *n* waits a uniform delay in `[ceil/2, ceil]` where `ceil = min(5 min, 1 s × 2^(n-1))`. A server `Retry-After` (seconds or HTTP date) is used as given, clamped to 1 s – 1 h.
+- Permanent rejections (other `4xx`, and a `2xx` from a legacy endpoint that cannot acknowledge) are not retried. The record is marked `rejected`, kept for diagnostics, and counted in `getDeliveryHealth().permanentRejections`.
+- `visibilitychange` to `hidden` and `pagehide` select pending records oldest-first within a combined **48 KiB** budget and hand them to `fetch(..., { keepalive: true })`, or `sendBeacon` when `fetch` is unavailable. Beacon acceptance or a started keepalive request never deletes a record; only a valid `acceptedIds` acknowledgement observed while the page is still alive does. Records over budget, and Replay data, wait for foreground delivery.
+- When IndexedDB is unavailable or a write fails, the SDK falls back to a **bounded in-memory** best-effort lane (20 records / 1 MiB; the oldest is dropped and counted) and reports `degraded: true` rather than claiming durability.
+
+`getDeliveryHealth()` returns `pendingRecords`, `pendingBytes`, `rejectedRecords`, `retryCount`, `lastAckLatencyMs`, `permanentRejections`, `lastRejection`, `persistenceFailures`, `degraded`, `memoryFallbackRecords`, and `droppedMemoryRecords`.
 
 ### Collector acknowledgement
 

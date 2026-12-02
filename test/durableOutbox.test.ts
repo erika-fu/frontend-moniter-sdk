@@ -14,6 +14,7 @@ import {
     dispatchReport,
     flushReportQueueAsync,
     lazyReportBatch,
+    resetDeliveryRuntimeForTests,
     resetReportConfig,
     setConfig,
     subscribeReports,
@@ -25,7 +26,8 @@ describe("durable outbox delivery", () => {
     beforeEach(async () => {
         resetReportConfig();
         clearReportQueue();
-        resetOutboxConnectionForTests();
+        resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
         await clearOutboxForTests();
         vi.unstubAllGlobals();
     });
@@ -33,7 +35,8 @@ describe("durable outbox delivery", () => {
     afterEach(async () => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
-        resetOutboxConnectionForTests();
+        resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
         await clearOutboxForTests();
     });
 
@@ -85,7 +88,8 @@ describe("durable outbox delivery", () => {
             data: [{ type: "behavior", subType: "click" }],
         });
 
-        resetOutboxConnectionForTests();
+        resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
         clearReportQueue();
         resetReportConfig();
         setConfig({
@@ -194,7 +198,8 @@ describe("durable outbox delivery", () => {
         ];
 
         for (const testCase of cases) {
-            resetOutboxConnectionForTests();
+            resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
             await clearOutboxForTests();
             clearReportQueue();
             vi.stubGlobal("fetch", vi.fn(testCase.fetchImpl));
@@ -258,7 +263,8 @@ describe("durable outbox delivery", () => {
         await flushReportQueueAsync();
         expect(await listOutboxRecords()).toHaveLength(1);
 
-        await flushReportQueueAsync();
+        // The first failure scheduled a backoff; a reconnect skips that wait.
+        await flushReportQueueAsync({ ignoreBackoff: true });
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(bodies[0]).toBe(bodies[1]);
         expect(JSON.parse(bodies[0]!).id).toBe(JSON.parse(bodies[1]!).id);
@@ -334,7 +340,7 @@ describe("durable outbox delivery", () => {
         await flushReportQueueAsync();
         expect(await listOutboxRecords()).toHaveLength(1);
 
-        await flushReportQueueAsync();
+        await flushReportQueueAsync({ ignoreBackoff: true });
         expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).id).toBe(
             JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)).id,
         );
@@ -421,14 +427,16 @@ describe("durable outbox service integration", () => {
     beforeEach(async () => {
         resetReportConfig();
         clearReportQueue();
-        resetOutboxConnectionForTests();
+        resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
         await clearOutboxForTests();
         vi.unstubAllGlobals();
     });
 
     afterEach(async () => {
         vi.unstubAllGlobals();
-        resetOutboxConnectionForTests();
+        resetDeliveryRuntimeForTests();
+    resetOutboxConnectionForTests();
         await clearOutboxForTests();
         await Promise.all(
             fixtures.splice(0).map(async ({ server, directory }) => {
@@ -557,7 +565,7 @@ describe("durable outbox service integration", () => {
         await flushReportQueueAsync();
         expect(await listOutboxRecords()).toHaveLength(1);
 
-        await flushReportQueueAsync();
+        await flushReportQueueAsync({ ignoreBackoff: true });
         expect(await listOutboxRecords()).toHaveLength(0);
 
         const events = (await (

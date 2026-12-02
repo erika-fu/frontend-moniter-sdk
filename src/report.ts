@@ -3,8 +3,22 @@ import config, {
     type ReportConfigOptions,
 } from "./config.js";
 import { addCache, clearCache, getCache } from "./cache.js";
-import { deliverPendingOutbox } from "./outbox/deliver.js";
-import { putOutboxRecord } from "./outbox/store.js";
+import {
+    deliverPendingOutbox,
+    handoffPendingForLifecycle,
+    resetLifecycleHandoffForTests,
+} from "./outbox/deliver.js";
+import { resetDeliveryHealthForTests } from "./outbox/health.js";
+import {
+    enqueueRecord,
+    getDeliveryHealth,
+    pendingSnapshot,
+    resetOutboxQueueForTests,
+} from "./outbox/queue.js";
+import type { OutboxRecord } from "./outbox/store.js";
+
+export { getDeliveryHealth };
+export type { DeliveryHealth } from "./outbox/health.js";
 
 export {
     getReportConfig,
@@ -316,8 +330,45 @@ export function report<T>(data: T): boolean {
 }
 
 let flushInFlight: Promise<boolean> | undefined;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-async function persistAndDeliverStagedBatch(): Promise<boolean> {
+export interface FlushOptions {
+    /**
+     * Skip client-chosen backoff, e.g. when the browser reports it is online
+     * again. Service `Retry-After` guidance is still honoured.
+     */
+    ignoreBackoff?: boolean | undefined;
+}
+
+/**
+ * Snapshot staged reports into one immutable envelope record and clear
+ * staging synchronously, so concurrent reports are neither wiped nor merged.
+ */
+function stageBatchRecord(): OutboxRecord | undefined {
+    const batch = getCache();
+    if (batch.length === 0) {
+        return undefined;
+    }
+
+    try {
+        const envelope = createEnvelope(batch);
+        const record: OutboxRecord = {
+            id: envelope.id,
+            encodedBody: JSON.stringify(envelope),
+            createdAt: Date.now(),
+        };
+        clearCache();
+        return record;
+    } catch {
+        // A batch that cannot be serialized can never be delivered.
+        clearCache();
+        return undefined;
+    }
+}
+
+async function persistAndDeliverStagedBatch(
+    options: FlushOptions,
+): Promise<boolean> {
     if (!config.url || typeof window === "undefined") {
         return false;
     }
@@ -328,49 +379,71 @@ async function persistAndDeliverStagedBatch(): Promise<boolean> {
         return flushQueueBestEffort();
     }
 
-    const batch = getCache();
-    let persistedNew = false;
-
-    if (batch.length > 0) {
-        let encodedBody: string;
-        let envelopeId: string;
-        try {
-            const envelope = createEnvelope(batch);
-            envelopeId = envelope.id;
-            encodedBody = JSON.stringify(envelope);
-        } catch {
-            return false;
-        }
-
-        // Clear staging before any await so concurrent reports are not wiped
-        // or merged into this envelope. Restore the snapshot if persist fails.
-        clearCache();
-        try {
-            await putOutboxRecord({
-                id: envelopeId,
-                encodedBody,
-                createdAt: Date.now(),
-            });
-            persistedNew = true;
-        } catch {
-            for (const item of batch) {
-                addCache(item);
-            }
-            return false;
-        }
+    const record = stageBatchRecord();
+    if (record) {
+        // Storage failure falls back to bounded memory and degrades health.
+        await enqueueRecord(record);
     }
 
-    const outcomes = await deliverPendingOutbox(config.url);
-    return persistedNew || outcomes.length > 0;
+    const outcomes = await deliverPendingOutbox(config.url, {
+        ignoreBackoff: options.ignoreBackoff === true,
+    });
+    return record !== undefined || outcomes.length > 0;
+}
+
+/**
+ * Arm one timer for the earliest scheduled retry so pending records resume
+ * when their backoff or server-guided delay expires.
+ */
+function rescheduleRetryTimer(): void {
+    if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+    }
+    if (!config.url || config.isImageUpload) {
+        return;
+    }
+
+    let earliest: number | undefined;
+    for (const record of pendingSnapshot()) {
+        if (record.nextAttemptAt === undefined) {
+            continue;
+        }
+        const dueAt = Math.max(
+            record.nextAttemptAt,
+            record.serverHoldUntil ?? 0,
+        );
+        earliest = earliest === undefined ? dueAt : Math.min(earliest, dueAt);
+    }
+    if (earliest === undefined) {
+        return;
+    }
+
+    const timer = setTimeout(
+        () => {
+            retryTimer = undefined;
+            flushReportQueueAsync().catch(() => undefined);
+        },
+        Math.max(0, earliest - Date.now()),
+    );
+    // Never keep a Node-based host alive just for a retry timer.
+    (timer as { unref?: () => void }).unref?.();
+    retryTimer = timer;
 }
 
 /**
  * Persist the staged batch as one immutable Outbox envelope, then attempt
- * foreground delivery. Staging is cleared only after a successful persist.
- * Outbox records are deleted only when the collector acknowledges their id.
+ * delivery of every record whose retry time has arrived. Records are deleted
+ * only when the collector acknowledges their id; failures schedule a retry.
  */
-export async function flushReportQueueAsync(): Promise<boolean> {
+export async function flushReportQueueAsync(
+    options: FlushOptions = {},
+): Promise<boolean> {
     if (flushInFlight) {
+        if (options.ignoreBackoff) {
+            // A running pass may already have skipped records still in backoff.
+            return flushInFlight.then(() => flushReportQueueAsync(options));
+        }
         return flushInFlight;
     }
 
@@ -378,14 +451,18 @@ export async function flushReportQueueAsync(): Promise<boolean> {
         let flushed = false;
         try {
             while (true) {
-                const result = await persistAndDeliverStagedBatch();
+                const result = await persistAndDeliverStagedBatch(options);
                 flushed = result || flushed;
-                if (getCache().length === 0) {
+                // Image mode is a single best-effort attempt per flush.
+                if (getCache().length === 0 || config.isImageUpload) {
                     return flushed;
                 }
             }
+        } catch {
+            return flushed;
         } finally {
             flushInFlight = undefined;
+            rescheduleRetryTimer();
         }
     })();
 
@@ -404,6 +481,36 @@ function flushQueue(): boolean {
     return batch.length > 0;
 }
 
+/**
+ * Page is hiding or terminating: persist whatever is staged, then make a
+ * small synchronous best-effort handoff within the lifecycle size budget.
+ * Handoff never deletes a record; only a service acknowledgement does.
+ */
+function flushForLifecycle(): void {
+    if (!config.url || typeof window === "undefined") {
+        return;
+    }
+    if (config.isImageUpload) {
+        flushQueueBestEffort();
+        return;
+    }
+
+    const record = stageBatchRecord();
+    if (record) {
+        // Registers in the synchronous mirror before the IndexedDB write.
+        void enqueueRecord(record);
+    }
+    handoffPendingForLifecycle(config.url);
+    rescheduleRetryTimer();
+}
+
+function resumeDelivery(options: FlushOptions = {}): void {
+    if (!config.url || typeof window === "undefined") {
+        return;
+    }
+    flushReportQueueAsync(options).catch(() => undefined);
+}
+
 function installLifecycleFlush(): void {
     if (
         typeof window === "undefined" ||
@@ -415,16 +522,47 @@ function installLifecycleFlush(): void {
 
     // 每个 Window 只注册一次，避免重复初始化 SDK 时重复发送同一批数据。
     lifecycleWindow = window;
-    window.addEventListener("pagehide", flushQueue);
+    window.addEventListener("pagehide", flushForLifecycle);
+    // Connectivity returned: the previous failure says nothing about now.
+    window.addEventListener("online", () => resumeDelivery({ ignoreBackoff: true }));
+    // Restored from the back/forward cache: the document is active again.
+    window.addEventListener("pageshow", () => resumeDelivery());
     const documentTarget = window.document;
     if (documentTarget) {
-        // 页面隐藏或卸载前，优先把未达到批量阈值的数据发送出去。
         documentTarget.addEventListener("visibilitychange", () => {
             if (documentTarget.visibilityState === "hidden") {
-                flushQueue();
+                // 页面隐藏或卸载前，优先把未达到批量阈值的数据交给浏览器。
+                flushForLifecycle();
+            } else if (documentTarget.visibilityState === "visible") {
+                resumeDelivery();
             }
         });
     }
+}
+
+/**
+ * SDK startup: install lifecycle triggers and resume delivery of records left
+ * pending by an earlier page load.
+ */
+export function startOutboxDelivery(): void {
+    if (!config.url || typeof window === "undefined") {
+        return;
+    }
+    installLifecycleFlush();
+    resumeDelivery();
+}
+
+/** Clear timers and in-memory Outbox/health state between tests. */
+export function resetDeliveryRuntimeForTests(): void {
+    if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+    }
+    flushInFlight = undefined;
+    lifecycleWindow = undefined;
+    resetOutboxQueueForTests();
+    resetDeliveryHealthForTests();
+    resetLifecycleHandoffForTests();
 }
 
 /**

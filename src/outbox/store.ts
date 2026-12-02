@@ -1,7 +1,24 @@
+export interface OutboxRejection {
+    /** HTTP status of the permanent rejection (0 when not HTTP related). */
+    status: number;
+    reason: string;
+    at: number;
+}
+
 export interface OutboxRecord {
     id: string;
+    /** Immutable encoded envelope; resent byte-for-byte on every attempt. */
     encodedBody: string;
     createdAt: number;
+    /** Retryable delivery failures so far; absent means never attempted. */
+    attempts?: number | undefined;
+    /** Earliest time (epoch ms) the scheduler may retry this record. */
+    nextAttemptAt?: number | undefined;
+    /** Service-supplied retry guidance (epoch ms); honoured even after `online`. */
+    serverHoldUntil?: number | undefined;
+    /** `rejected` records are never retried; they stay for diagnostics. */
+    status?: "pending" | "rejected" | undefined;
+    rejection?: OutboxRejection | undefined;
 }
 
 const DB_NAME = "frontend-moniter-sdk-outbox";

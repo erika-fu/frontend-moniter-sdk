@@ -19,6 +19,7 @@ import {
 } from "./performance/index.js";
 import {
     setConfig,
+    startOutboxDelivery,
     subscribeReports,
     type ReportConfigOptions,
 } from "./report.js";
@@ -39,12 +40,14 @@ export * from "./replay/index.js";
 export {
     beaconRequest,
     flushReportQueue,
+    getDeliveryHealth,
     imgRequest,
     isSupportSendBeacon,
     lazyReportBatch,
     report,
     setConfig,
     xhrRequest,
+    type DeliveryHealth,
     type ReportConfig,
     type ReportConfigOptions,
     type ReportEnvelope,
@@ -64,6 +67,8 @@ export type SDKOptions = ReportConfigOptions;
  */
 export function init(options: SDKOptions = {}): void {
     setConfig(options);
+    // Resume delivery of reports left pending by an earlier page load.
+    startOutboxDelivery();
 }
 
 /**

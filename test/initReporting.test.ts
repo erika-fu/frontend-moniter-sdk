@@ -14,6 +14,7 @@ import {
 import {
   clearReportQueue,
   flushReportQueueAsync,
+  resetDeliveryRuntimeForTests,
   resetReportConfig,
 } from "../src/report.js";
 
@@ -21,6 +22,7 @@ describe("reporting after SDK initialization", () => {
   beforeEach(async () => {
     resetReportConfig();
     clearReportQueue();
+    resetDeliveryRuntimeForTests();
     resetOutboxConnectionForTests();
     await clearOutboxForTests();
   });
@@ -28,6 +30,7 @@ describe("reporting after SDK initialization", () => {
   afterEach(async () => {
     stopObserveBehavior();
     vi.unstubAllGlobals();
+    resetDeliveryRuntimeForTests();
     resetOutboxConnectionForTests();
     await clearOutboxForTests();
   });

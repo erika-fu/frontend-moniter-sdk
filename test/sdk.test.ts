@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   setConfig,
+  startOutboxDelivery,
   observeBehavior,
   observeError,
     observePerformance,
@@ -12,6 +13,7 @@ const {
   } =
   vi.hoisted(() => ({
     setConfig: vi.fn(),
+    startOutboxDelivery: vi.fn(),
     observeBehavior: vi.fn(),
     observeError: vi.fn(),
     observePerformance: vi.fn(),
@@ -34,6 +36,7 @@ vi.mock("../src/performance/index.js", () => ({
 }));
 vi.mock("../src/report.js", () => ({
   setConfig,
+  startOutboxDelivery,
 }));
 vi.mock("../src/replay/index.js", () => ({
   observeReplay,
@@ -61,6 +64,7 @@ describe("SDK initialization", () => {
       appId: "web",
       batchSize: 10,
     });
+    expect(startOutboxDelivery).toHaveBeenCalledTimes(1);
     expect(observeBehavior).not.toHaveBeenCalled();
     expect(observePerformance).not.toHaveBeenCalled();
     expect(observeError).not.toHaveBeenCalled();
