@@ -45,7 +45,7 @@
 
 `src/cache.ts` 只在模块内部持有缓存。入队和读取都会复制数据，优先使用 `structuredClone`，失败后递归处理数组、普通对象、Date、RegExp 和循环引用，防止回调修改待发送数据。
 
-`flushQueue` 先取快照再发送，只有传输函数返回 true 才清空；Beacon 被拒绝时数据仍在缓存。对 XHR 来说，true 只表示异步任务已经安排；对 Image 来说，true 只表示已设置 `src`，二者都不是服务端持久化确认。`subscribeReports(listener)` 返回取消函数，所有订阅者分别 try/catch；订阅收到的是单条原始采集数据，不是 envelope。
+`flushQueue` 先取快照再发送，只有传输函数返回 true 才清空；Beacon 被拒绝时数据仍在缓存。对 XHR 来说，true 只表示异步任务已经安排；对 Image 来说，true 只表示已设置 `src`。浏览器交接成功**不等于**采集端持久化；耐久 Outbox 只有在版本化接口确认 `acceptedIds` 之后才可删除对应记录（见 [reporting.md](reporting.md)）。`subscribeReports(listener)` 返回取消函数，所有订阅者分别 try/catch；订阅收到的是单条原始采集数据，不是 envelope。
 
 ## 5. Report API
 

@@ -130,85 +130,7 @@ Envelope 原意是“信封”，在这里指发送监控数据时使用的**统
 
 不同类型的 Performance、Behavior、Error 和 Replay 数据都使用同一种 Envelope，服务端因此可以统一校验、归属、去重和存储。
 
-`report(data)` 在真正发送前调用 `createEnvelope(data)`：
-# Reporting Pipeline
-
-This document explains how collected monitoring data moves from an observer to the monitoring server. Module-specific fields are documented separately in [Behavior](behavior.md), [Performance](performance.md), [Error](error.md), and [Replay](replay.md).
-
-## 1. Overview
-
-```text
-Browser event or API result
-  -> observeXxx normalizes it into a plain report object
-  -> dispatchReport(data, onReport)
-       1. queue it for network reporting
-       2. notify global subscribers
-       3. invoke the observer-local callback
-  -> flush the queue when a trigger is reached
-  -> create a protocol v1 envelope
-  -> Image GET, Beacon, or XHR POST
-  -> server validation, normalization, and storage
-```
-
-Each branch of `dispatchReport` is isolated with `try/catch`. A transport or consumer exception therefore does not propagate into application code or prevent the other consumers from running.
-
-`init()` only updates reporting configuration; it does not start any observer. Applications should initialize the SDK before starting behavior, performance, error, or replay observation.
-
-## 2. Configuration
-
-```ts
-monitor.init({
-  url: "https://monitor.example.com/api/v1/reportData",
-  projectName: "storefront",
-  appId: "web",
-  userId: "user-1",
-  release: "web@2026.10.26",
-  batchSize: 5,
-  isImageUpload: false,
-});
-```
-
-| Option | Default | Purpose |
-| --- | --- | --- |
-| `url` | `""` | Report endpoint. No network data is queued when it is empty. |
-| `projectName` | `""` | Project identity added to every envelope. |
-| `appId` | `""` | Application identity added to every envelope. |
-| `userId` | `""` | Application-provided user identity. |
-| `release` | `""` | Release identity, also used for server-side SourceMap resolution. |
-| `batchSize` | `5` | Number of ordinary reports required to trigger a flush. Zero is treated as one report per batch. |
-| `isImageUpload` | `false` | Use an Image GET request instead of Beacon/XHR. |
-
-Configuration updates only the supplied fields. Identity and environment fields are read when a queue is flushed, so a batch uses the configuration and page environment current at flush time rather than values snapshotted when each item was collected.
-
-## 3. Collection and local delivery
-
-Observers convert browser-owned values into JSON-compatible report objects before dispatch. For example, DOM event paths become string arrays, Fetch/XHR outcomes become normalized request records, and errors may be enriched with release and Replay context.
-
-A report then has three destinations, in this order:
-
-1. `lazyReportBatch(data)` queues a copy for network delivery when `url` is configured.
-2. `subscribe(listener)` notifies every global subscriber with the original single report.
-3. The observer's optional `onReport` callback receives that same single report.
-
-Without a configured `url`, network queuing is skipped, but subscribers and local callbacks still run. The queue clones values when writing and reading so later consumer mutations do not change the queued copy.
-
-## 4. Queue and flush triggers
-
-Ordinary behavior, performance, and error reports share one in-memory queue. The queue is flushed when any of the following occurs:
-
-- its length reaches `batchSize`;
-- the application calls `flushReportQueue()`;
-- the page emits `pagehide`;
-- document visibility changes to `hidden`;
-- a Replay batch forces a shared-queue flush.
-
-Lifecycle listeners are installed lazily on the first queued report and only once per `Window`. The SDK does not use `beforeunload`, periodically flush partial batches, persist the queue, or impose a general queue-size limit. A partial batch can therefore remain in memory until another report, an explicit flush, or a lifecycle event provides a trigger.
-
-`flushReportQueue()` reports whether a non-empty queue was accepted by a transport. It is useful before application-controlled transitions where best-effort delivery should begin immediately.
-
-## 5. Envelope
-
-At flush time, the queued array is wrapped in one protocol envelope:
+`report(data)` 在真正发送前调用 `createEnvelope(data)`，得到：
 
 ```ts
 interface ReportEnvelope<T> {
@@ -230,10 +152,9 @@ interface ReportEnvelope<T> {
 }
 ```
 
-<<<<<<< HEAD
 观察器正常经过批处理时，`data` 是事件数组。直接调用 `report(data)` 时参数会原样放入 `data`；本仓库服务端要求它是数组，因此直接对接 `/api/v1/reportData` 时应调用 `report([event])`。
 
-`sessionId` 在当前 SDK 模块生命周期内稳定，`id` 每个 Envelope 新生成。`timestamp`、`environment.url` 等在 flush 时读取，所以批次跨越 SPA 导航时，它们不一定等于单条事件的发生时间和页面；诊断时应优先使用事件自己的 `startTime`、`pageUrl` 等字段。
+`sessionId` 在当前 SDK 模块生命周期内稳定。`id` 在 Envelope 首次创建时生成，并在每一次重试中保持不变，作为服务端幂等键。`timestamp`、`environment.url` 等在 flush 时读取，所以批次跨越 SPA 导航时，它们不一定等于单条事件的发生时间和页面；诊断时应优先使用事件自己的 `startTime`、`pageUrl` 等字段。
 
 ## 5. 传输选择
 
@@ -513,18 +434,46 @@ Replay 采集
 
 通常业务只需使用 `init`、各观察器和可选的 `subscribe`。直接调用 `lazyReportBatch`、`report` 或具体 transport 时，调用方需要自行保证数据可序列化、批次结构正确，并理解其返回值不代表服务端确认。
 
-## 8. 服务端接收
+## 8. 服务端接收与持久确认
 
 推荐上报地址为 `/api/v1/reportData`。服务端同时兼容旧地址 `/reportData`：
 
-1. GET 从 `data` 查询参数读取 Image 载荷，POST 从请求体读取 Beacon/XHR 载荷；
+1. GET 从 `data` 查询参数读取 Image 载荷，POST 从请求体读取 Beacon/XHR/fetch 载荷；
 2. 校验 `data` 必须为数组；版本化接口还要求 `protocolVersion: 1`、非空 `appId` 及完整 envelope 字段；
 3. 对 Error 事件按 `release` 和文件信息尝试解析 SourceMap；
 4. 对 Replay 校验事件数、时长和存储体积上限；
-5. 保存 envelope，并把 `data[]` 拆成可查询的 Performance、Behavior、Error、Replay 事件；
-6. 版本化接口成功后返回 HTTP `202 { "status": "accepted" }`。
+5. 持久化保存 envelope，并把 `data[]` 拆成可查询事件；已存在的 envelope `id` 会被忽略，不产生重复规范化事件；
+6. 版本化接口在**持久接受之后**返回 HTTP `202`：
 
-SDK 当前不会读取该响应来确认落库：Beacon 没有业务响应，XHR 又在异步任务安排后立即返回。因此 SDK 的 `boolean` 表示“同步阶段是否接受或安排传输”，不是端到端送达保证。
+```json
+{ "status": "accepted", "acceptedIds": ["<envelope.id>"] }
+```
+
+`status: "accepted"` 保持兼容；`acceptedIds` 列出本次已持久接受的 envelope 标识，包括此前请求已经落库的重复 `id`。缺少非空 `id` 时仍返回 `status: "accepted"` 且 `acceptedIds` 为空数组；需要耐久投递的客户端必须携带稳定 `id`。旧地址 `/reportData` 仍返回 `200` 与纯文本 `ok`。
+
+### 失败语义（SDK 可执行）
+
+| 类别 | HTTP | 响应要点 | SDK 动作 |
+| --- | --- | --- | --- |
+| 永久拒绝 | `400` | `{ "error": "invalid_report", "message" }` | 不要重试该 envelope；不得当作确认 |
+| 永久拒绝 | `413` | `{ "error": "request_too_large" \| "replay_limit_exceeded", "message" }` | 不要重试同一载荷；不得当作确认 |
+| 永久拒绝 | `405` | Method Not Allowed | 不要重试该方法 |
+| 可重试 | `500` | `{ "error": "internal_server_error", "message" }`，并带 `Retry-After: 5` | 按 `Retry-After`（秒）或指数退避后重试；保留 Outbox |
+| 可重试 | 网络超时 / 无响应 | 无确认体 | 视为未确认，保留 Outbox 并重试 |
+
+缺少或非法的 `Retry-After` 时，客户端使用自选指数退避。
+
+### 请求体与投递通道预算
+
+| 通道 | 上限 | 说明 |
+| --- | --- | --- |
+| 前台普通请求 | 默认 **1 MiB**（`reportMaxBytes`） | 版本化 collector 的请求体上限 |
+| 生命周期 Beacon / keepalive | 编码后 **≤ 48 KiB** | 低于浏览器约 64 KiB keepalive 总预算的安全余量 |
+| 大型 Replay | **禁止**走 Beacon/keepalive | 仅在前台生命周期内分块发送，并逐块等待确认 |
+
+### 浏览器交接 ≠ 采集端持久化
+
+`sendBeacon` 返回 `true`、keepalive `fetch` 启动、Image 设置 `src`、或 XHR 任务被安排，都只表示浏览器接受了交接，**不等于** collector 已持久化。只有版本化接口返回的确认（`acceptedIds` 中的标识）才允许耐久 Outbox 删除对应记录。当前 SDK 运行时仍可能在交接成功后清空内存队列；耐久 Outbox 行为见 [telemetry-delivery-architecture](telemetry-delivery-architecture.md)。
 
 ## 9. 最小配置
 
@@ -548,8 +497,86 @@ monitor.error();
 flushReportQueue();
 ```
 
-=======
-`id` identifies one envelope for tracing and server-side deduplication. `sessionId` is generated lazily and remains stable for the lifetime of the loaded SDK module. `timestamp` and `environment` describe the flush, while module-specific report fields describe the original event.
+---
+
+# Reporting Pipeline (English)
+
+This document explains how collected monitoring data moves from an observer to the monitoring server. Module-specific fields are documented separately in [Behavior](behavior.md), [Performance](performance.md), [Error](error.md), and [Replay](replay.md).
+
+## 1. Overview
+
+```text
+Browser event or API result
+  -> observeXxx normalizes it into a plain report object
+  -> dispatchReport(data, onReport)
+       1. queue it for network reporting
+       2. notify global subscribers
+       3. invoke the observer-local callback
+  -> flush the queue when a trigger is reached
+  -> create a protocol v1 envelope
+  -> Image GET, Beacon, or XHR POST
+  -> server validation, durable storage, acknowledgement
+```
+
+Each branch of `dispatchReport` is isolated with `try/catch`. A transport or consumer exception therefore does not propagate into application code or prevent the other consumers from running.
+
+`init()` only updates reporting configuration; it does not start any observer. Applications should initialize the SDK before starting behavior, performance, error, or replay observation.
+
+## 2. Configuration
+
+```ts
+monitor.init({
+  url: "https://monitor.example.com/api/v1/reportData",
+  projectName: "storefront",
+  appId: "web",
+  userId: "user-1",
+  release: "web@2026.10.26",
+  batchSize: 5,
+  isImageUpload: false,
+});
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `url` | `""` | Report endpoint. No network data is queued when it is empty. |
+| `projectName` | `""` | Project identity added to every envelope. |
+| `appId` | `""` | Application identity added to every envelope. |
+| `userId` | `""` | Application-provided user identity. |
+| `release` | `""` | Release identity, also used for server-side SourceMap resolution. |
+| `batchSize` | `5` | Number of ordinary reports required to trigger a flush. Zero is treated as one report per batch. |
+| `isImageUpload` | `false` | Use an Image GET request instead of Beacon/XHR. |
+
+Configuration updates only the supplied fields. Identity and environment fields are read when a queue is flushed, so a batch uses the configuration and page environment current at flush time rather than values snapshotted when each item was collected.
+
+## 3. Collection and local delivery
+
+Observers convert browser-owned values into JSON-compatible report objects before dispatch. For example, DOM event paths become string arrays, Fetch/XHR outcomes become normalized request records, and errors may be enriched with release and Replay context.
+
+A report then has three destinations, in this order:
+
+1. `lazyReportBatch(data)` queues a copy for network delivery when `url` is configured.
+2. `subscribe(listener)` notifies every global subscriber with the original single report.
+3. The observer's optional `onReport` callback receives that same single report.
+
+Without a configured `url`, network queuing is skipped, but subscribers and local callbacks still run. The queue clones values when writing and reading so later consumer mutations do not change the queued copy.
+
+## 4. Queue and flush triggers
+
+Ordinary behavior, performance, and error reports share one in-memory queue. The queue is flushed when any of the following occurs:
+
+- its length reaches `batchSize`;
+- the application calls `flushReportQueue()`;
+- the page emits `pagehide`;
+- document visibility changes to `hidden`;
+- a Replay batch forces a shared-queue flush.
+
+Lifecycle listeners are installed lazily on the first queued report and only once per `Window`. The SDK does not use `beforeunload`, periodically flush partial batches, persist the queue, or impose a general queue-size limit. A partial batch can therefore remain in memory until another report, an explicit flush, or a lifecycle event provides a trigger.
+
+`flushReportQueue()` reports whether a non-empty queue was accepted by a transport. It is useful before application-controlled transitions where best-effort delivery should begin immediately.
+
+## 5. Envelope
+
+At flush time, the queued array is wrapped in one protocol envelope (same `ReportEnvelope` shape as above). `id` identifies one envelope for tracing and server-side idempotency; it is stable from first creation through every retry. `sessionId` is generated lazily and remains stable for the lifetime of the loaded SDK module. `timestamp` and `environment` describe the flush, while module-specific report fields describe the original event.
 
 The public `report(data)` function can envelope any JSON-serializable value. Normal observers send an array because the bundled server requires `data` to be an array.
 
@@ -570,19 +597,45 @@ XHR sends `Content-Type: application/json` during an idle callback with a three-
 
 The recommended endpoint is `POST /api/v1/reportData`; Image mode can use `GET /api/v1/reportData?data=...`. The bundled server also supports the legacy `/reportData` routes.
 
-## 7. Delivery and failure semantics
+## 7. Delivery and acknowledgement semantics
 
-Delivery is best-effort rather than acknowledged:
+Browser handoff is not collector persistence:
 
-- JSON serialization failure, missing browser transport, or immediate Beacon rejection returns `false` and leaves the queue intact.
+- JSON serialization failure, missing browser transport, or immediate Beacon rejection returns `false` and leaves the in-memory queue intact.
 - A Beacon return value of `true` only means the browser accepted the payload for delivery.
 - Image success only means `src` was assigned.
 - XHR success only means the asynchronous send was scheduled.
-- Later network errors and HTTP 4xx/5xx responses are not inspected, retried, or restored to the queue.
+- Only a versioned collector acknowledgement naming an envelope id permits durable Outbox deletion of that id.
 
-The SDK has no timed retry, exponential backoff, durable queue, or delivery acknowledgement. Once a transport accepts or schedules a payload, the in-memory queue is cleared. Lifecycle delivery is therefore also best-effort; Beacon is preferred, while an asynchronous XHR fallback may not complete during page termination.
+Current SDK runtime still clears the in-memory queue after handoff acceptance and does not yet read acknowledgements. Durable Outbox behavior is specified in [telemetry-delivery-architecture](telemetry-delivery-architecture.md).
 
-All queued values must remain JSON-serializable. A value that cannot be serialized prevents that queue snapshot from flushing and may block later reports behind it.
+### Collector acknowledgement
+
+After durable acceptance, `POST`/`GET /api/v1/reportData` returns HTTP `202`:
+
+```json
+{ "status": "accepted", "acceptedIds": ["<envelope.id>"] }
+```
+
+Duplicate resubmission of an already stored `id` still returns `202` with that id in `acceptedIds` and does not create duplicate normalized events. Legacy `/reportData` remains `200` with plain-text `ok`. Clients that only inspect `status` remain compatible.
+
+### Failure classes
+
+| Class | HTTP | Body / headers | Client action |
+| --- | --- | --- | --- |
+| Permanent | `400` | `{ "error": "invalid_report", "message" }` | Do not retry; not an acknowledgement |
+| Permanent | `413` | `{ "error": "request_too_large" \| "replay_limit_exceeded", "message" }` | Do not retry the same payload; not an acknowledgement |
+| Permanent | `405` | Method Not Allowed | Do not retry that method |
+| Retryable | `500` | `{ "error": "internal_server_error", "message" }` plus `Retry-After: 5` | Retry after the delay (or exponential backoff if the header is absent/invalid); keep Outbox records |
+| Retryable | network / timeout | no acknowledgement body | Treat as unacknowledged; keep Outbox records and retry |
+
+### Size lanes
+
+| Lane | Limit | Rule |
+| --- | --- | --- |
+| Foreground collector body | **1 MiB** default (`reportMaxBytes`) | Ordinary versioned requests |
+| Lifecycle Beacon / keepalive | **≤ 48 KiB** encoded | Safety margin under the ~64 KiB keepalive budget |
+| Large Replay | **excluded** from Beacon/keepalive | Send only during normal page lifetime as independently acknowledged chunks |
 
 ## 8. Replay reporting
 
@@ -590,7 +643,7 @@ Replay uses an additional rrweb buffer before entering the shared reporting queu
 
 Replay batches bypass ordinary `batchSize` so a coherent replay segment is not split by the general count threshold. Large batches are divided at approximately 512 KiB of serialized item data. Because Replay ultimately uses the shared report queue, a Replay-triggered flush may include ordinary reports already waiting there.
 
-Replay events still held only in the pre-error buffer are not uploaded merely because the page is hidden or unloaded. See [Replay](replay.md) for its lifecycle, privacy controls, and limits.
+Replay events still held only in the pre-error buffer are not uploaded merely because the page is hidden or unloaded. Large Replay payloads must not use Beacon/keepalive; see [Replay](replay.md) for lifecycle, privacy controls, and limits.
 
 ## 9. Server ingestion
 
@@ -600,9 +653,7 @@ The bundled server:
 2. validates the protocol envelope and report limits;
 3. resolves supported error stacks with uploaded SourceMaps;
 4. stores the envelope and normalized event rows transactionally;
-5. ignores an already stored envelope `id`, making resubmission of the same envelope idempotent.
+5. ignores an already stored envelope `id`, making resubmission of the same envelope idempotent;
+6. acknowledges durably accepted ids as `{ "status": "accepted", "acceptedIds": [...] }` on the versioned endpoint.
 
-A successful versioned request returns HTTP `202` with `{ "status": "accepted" }`. Invalid input returns `400`, oversized reports or Replay-limit violations return `413`, unsupported methods return `405`, and unexpected processing failures return `500`. The default request-size limit is 1 MiB.
-
-For endpoint setup, persistence, SourceMaps, and query APIs, see [Server](server.md).
->>>>>>> 5a09ba8a7d5906f7d7473f4050b3540642eacaf8
+Invalid input returns `400`, oversized reports or Replay-limit violations return `413`, unsupported methods return `405`, and unexpected processing failures return `500` with `Retry-After: 5`. The default request-size limit is 1 MiB.

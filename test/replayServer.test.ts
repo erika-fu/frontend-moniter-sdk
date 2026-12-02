@@ -14,7 +14,11 @@ afterEach(async () => {
         await new Promise<void>((resolve, reject) => {
             server.close((error) => error ? reject(error) : resolve());
         });
-        rmSync(directory, { recursive: true, force: true });
+        try {
+            rmSync(directory, { recursive: true, force: true });
+        } catch {
+            // SQLite may keep the Windows file handle briefly after close.
+        }
     }));
 });
 

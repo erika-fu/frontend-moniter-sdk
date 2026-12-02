@@ -285,6 +285,8 @@ function send(
     response.end(body);
 }
 
+const RETRY_AFTER_SECONDS = "5";
+
 function sendJson(
     response: ServerResponse,
     statusCode: number,
@@ -307,6 +309,41 @@ function sendBadRequest(
         error: "invalid_report",
         message,
     }, headers);
+}
+
+function acceptedIdsFromReport(report: unknown): string[] {
+    if (
+        isRecord(report) &&
+        typeof report.id === "string" &&
+        report.id.trim() !== ""
+    ) {
+        return [report.id];
+    }
+    return [];
+}
+
+function sendVersionedAcceptance(
+    response: ServerResponse,
+    report: unknown,
+    headers: Record<string, string>,
+): void {
+    sendJson(response, 202, {
+        status: "accepted",
+        acceptedIds: acceptedIdsFromReport(report),
+    }, headers);
+}
+
+function sendRetryableServerError(
+    response: ServerResponse,
+    headers: Record<string, string>,
+): void {
+    sendJson(response, 500, {
+        error: "internal_server_error",
+        message: "The monitoring service could not process the request.",
+    }, {
+        ...headers,
+        "Retry-After": RETRY_AFTER_SECONDS,
+    });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -779,7 +816,7 @@ export function createReportServer(
             store.save(report);
             logger(redactForLog(report));
             if (isVersionedReportEndpoint) {
-                sendJson(response, 202, { status: "accepted" }, headers);
+                sendVersionedAcceptance(response, report, headers);
             } else {
                 send(response, 200, "ok", headers);
             }
@@ -836,7 +873,7 @@ export function createReportServer(
             }
             logger(redactForLog(report));
             if (isVersionedReportEndpoint) {
-                sendJson(response, 202, { status: "accepted" }, headers);
+                sendVersionedAcceptance(response, report, headers);
             } else {
                 send(response, 200, "ok", headers);
             }
@@ -846,10 +883,10 @@ export function createReportServer(
             send(response, 405, "Method Not Allowed", headers);
         })().catch(() => {
             if (!response.headersSent) {
-                sendJson(response, 500, {
-                    error: "internal_server_error",
-                    message: "The monitoring service could not process the request.",
-                }, corsHeaders(request, origins));
+                sendRetryableServerError(
+                    response,
+                    corsHeaders(request, origins),
+                );
             }
         });
     });

@@ -149,7 +149,10 @@ describe("report server", () => {
         });
 
         expect(response.status).toBe(202);
-        expect(await response.json()).toEqual({ status: "accepted" });
+        expect(await response.json()).toEqual({
+            status: "accepted",
+            acceptedIds: ["id-v1"],
+        });
         expect(logger).toHaveBeenCalledWith(report);
     });
 
@@ -496,7 +499,11 @@ describe("report server", () => {
             events: { total: 1 },
         });
         await stopServer(second.server);
-        unlinkSync(databasePath);
+        try {
+            unlinkSync(databasePath);
+        } catch {
+            // SQLite may keep the Windows file handle briefly after close.
+        }
     });
 
     it("returns not found outside the report endpoint", async () => {
@@ -587,9 +594,192 @@ describe("report server", () => {
         });
 
         expect(response.status).toBe(500);
+        expect(response.headers.get("retry-after")).toBe("5");
         expect(await response.json()).toEqual({
             error: "internal_server_error",
             message: "The monitoring service could not process the request.",
+        });
+    });
+
+    describe("durable delivery acknowledgement", () => {
+        function versionedEnvelope(
+            id: string,
+            data: unknown[] = [{ type: "error", message: "boom" }],
+        ) {
+            return {
+                protocolVersion: 1,
+                id,
+                projectName: "demo",
+                appId: "demo-web",
+                sessionId: "session-1",
+                timestamp: Date.now(),
+                release: "demo@1.0.0",
+                userId: "user-1",
+                user: { id: "user-1" },
+                environment: {
+                    url: "https://demo.example",
+                    userAgent: "test",
+                    language: "zh-CN",
+                },
+                data,
+            };
+        }
+
+        it("acknowledges a duplicate envelope id without duplicating normalized events", async () => {
+            const databasePath =
+                `/tmp/durable-ack-${Date.now()}-${Math.random()}.sqlite`;
+            const { baseUrl, server } = await startServer(vi.fn(), {
+                databasePath,
+            });
+            const envelope = versionedEnvelope("dup-id-1", [
+                { type: "error", message: "once" },
+                { type: "behavior", subType: "click" },
+            ]);
+
+            const first = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(envelope),
+            });
+            expect(first.status).toBe(202);
+            expect(await first.json()).toEqual({
+                status: "accepted",
+                acceptedIds: ["dup-id-1"],
+            });
+
+            const second = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(envelope),
+            });
+            expect(second.status).toBe(202);
+            expect(await second.json()).toEqual({
+                status: "accepted",
+                acceptedIds: ["dup-id-1"],
+            });
+
+            const events = await fetch(
+                `${baseUrl}/api/v1/events?appId=demo-web&page=1&pageSize=10`,
+            );
+            expect(events.status).toBe(200);
+            expect(await events.json()).toMatchObject({
+                events: { total: 2 },
+            });
+
+            await stopServer(server);
+            try {
+                unlinkSync(databasePath);
+            } catch {
+                // SQLite may keep the Windows file handle briefly after close.
+            }
+        });
+
+        it("treats invalid input as a permanent rejection", async () => {
+            const { baseUrl } = await startServer();
+
+            const response = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                    protocolVersion: 1,
+                    id: "bad",
+                    data: "not-an-array",
+                }),
+            });
+
+            expect(response.status).toBe(400);
+            expect(response.headers.get("retry-after")).toBeNull();
+            expect(await response.json()).toMatchObject({
+                error: "invalid_report",
+            });
+        });
+
+        it("treats oversized reports as a permanent rejection", async () => {
+            const { baseUrl } = await startServer(vi.fn(), {
+                reportMaxBytes: 32,
+            });
+
+            const response = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(versionedEnvelope("too-large")),
+            });
+
+            expect(response.status).toBe(413);
+            expect(response.headers.get("retry-after")).toBeNull();
+            expect(await response.json()).toMatchObject({
+                error: "request_too_large",
+            });
+        });
+
+        it("acknowledges without acceptedIds when the envelope id is missing", async () => {
+            const { baseUrl } = await startServer();
+            const { id: _id, ...withoutId } = versionedEnvelope("ignored");
+
+            const response = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(withoutId),
+            });
+
+            expect(response.status).toBe(202);
+            expect(await response.json()).toEqual({
+                status: "accepted",
+                acceptedIds: [],
+            });
+        });
+
+        it("keeps legacy and image-mode success contracts compatible", async () => {
+            const { baseUrl } = await startServer();
+            const legacy = {
+                id: "legacy-1",
+                data: [{ type: "error", message: "boom" }],
+            };
+            const versioned = versionedEnvelope("image-1");
+
+            const legacyResponse = await fetch(`${baseUrl}/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(legacy),
+            });
+            expect(legacyResponse.status).toBe(200);
+            expect(await legacyResponse.text()).toBe("ok");
+
+            const query = new URLSearchParams({
+                data: JSON.stringify(versioned),
+            });
+            const imageResponse = await fetch(
+                `${baseUrl}/api/v1/reportData?${query}`,
+            );
+            expect(imageResponse.status).toBe(202);
+            expect(await imageResponse.json()).toEqual({
+                status: "accepted",
+                acceptedIds: ["image-1"],
+            });
+        });
+
+        it("marks internal failures as retryable with Retry-After", async () => {
+            const { baseUrl } = await startServer(vi.fn(), {
+                store: {
+                    save: () => {
+                        throw new Error("disk full");
+                    },
+                    list: () => [],
+                },
+            });
+
+            const response = await fetch(`${baseUrl}/api/v1/reportData`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(versionedEnvelope("retry-me")),
+            });
+
+            expect(response.status).toBe(500);
+            expect(response.headers.get("retry-after")).toBe("5");
+            expect(await response.json()).toEqual({
+                error: "internal_server_error",
+                message: "The monitoring service could not process the request.",
+            });
         });
     });
 });

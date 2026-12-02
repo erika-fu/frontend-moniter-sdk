@@ -57,6 +57,8 @@ Create one immutable outbox record per envelope (or per bounded encoded batch) b
 
 The collector should return an acknowledgement only after it has durably accepted the listed IDs. On acknowledgement, delete exactly those IDs in a single IndexedDB transaction. If the client times out after the collector accepted a request, retrying is expected; deduplication makes it safe. This deliberately provides at-least-once **attempts**, not exactly-once browser-to-server delivery.
 
+The versioned `/api/v1/reportData` acknowledgement shape, permanent versus retryable failures, size lanes, and “browser handoff is not collector persistence” rule are defined in [reporting.md](reporting.md) (Chinese §8 / English §7).
+
 ### 2. Bound the queues independently
 
 Use three separately bounded limits:
