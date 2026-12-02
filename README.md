@@ -74,7 +74,19 @@ VITE_MONITOR_RELEASE=demo@0.1.0
 demo 还将普通监控报告的 `batchSize` 固定为 `1`，因此每批发送 1 条普通报告。这个配置不作用于 Replay：Replay 片段使用独立的最多 1000 个事件和 5 MiB 数据限制，并且不会被普通报告的 `batchSize` 拆散。详见 [Replay 会话录屏](docs/replay.md) 和 [Server 服务端文档](docs/server.md)。
 
 完整链路验收可运行 `npm run test:e2e`，会模拟 demo 的版本化信封，并从
-server 提供给 platform 的错误、性能和回放 API 查询结果。
+server 提供给 platform 的错误、性能、行为和回放 API 查询结果。
+
+耐久投递（IndexedDB Outbox + `acceptedIds` 确认）在 `isImageUpload: false` 时
+默认启用。用 `getDeliveryHealth()` 巡检待投递与降级状态；回退到尽力而为传输时
+设置 `isImageUpload: true`（此时不上传 Replay）。保证边界与浏览器故障注入见
+[docs/durable-delivery-validation.md](docs/durable-delivery-validation.md)；协议与
+迁移见 [docs/reporting.md](docs/reporting.md)。
+
+浏览器实测（需先 `npx playwright install chromium`）：
+
+```bash
+npm run test:browser
+```
 
 ## 常用命令
 

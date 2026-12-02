@@ -69,6 +69,13 @@ describe("monitoring delivery path", () => {
                         duration: 820,
                     },
                     {
+                        type: "behavior",
+                        subType: "click",
+                        target: "button.checkout",
+                        pageUrl: "http://localhost:4173/",
+                        clstag: "checkout.submit",
+                    },
+                    {
                         type: "replay",
                         subType: "event",
                         replayId: "demo-replay",
@@ -93,6 +100,15 @@ describe("monitoring delivery path", () => {
             url: "https://api.example.test/orders",
             status: 500,
         });
+
+        const events = await (await fetch(
+            `${baseUrl}/api/v1/events?appId=vue-demo&type=behavior`,
+        )).json() as {
+            events: { items: Array<{ type: string; subType: string }> };
+        };
+        expect(events.events.items.some((item) =>
+            item.type === "behavior" && item.subType === "click"
+        )).toBe(true);
 
         const replays = await (await fetch(
             `${baseUrl}/api/v1/replays?appId=vue-demo`,

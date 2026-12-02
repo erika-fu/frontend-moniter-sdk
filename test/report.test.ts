@@ -211,6 +211,58 @@ describe("reporting", () => {
     });
   });
 
+  it("isolates a throwing subscribe listener so later listeners and onReport still run", () => {
+    const first = vi.fn(() => {
+      throw new Error("subscriber boom");
+    });
+    const second = vi.fn();
+    const onReport = vi.fn();
+    const unsubscribeFirst = subscribeReports(first);
+    const unsubscribeSecond = subscribeReports(second);
+
+    expect(() =>
+      dispatchReport({ type: "behavior", subType: "click" }, onReport),
+    ).not.toThrow();
+
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith({
+      type: "behavior",
+      subType: "click",
+    });
+    expect(onReport).toHaveBeenCalledWith({
+      type: "behavior",
+      subType: "click",
+    });
+
+    unsubscribeFirst();
+    unsubscribeSecond();
+  });
+
+  it("isolates a throwing onReport callback without breaking batching or subscribe", async () => {
+    stubWindow();
+    const fetchMock = stubAcceptingFetch();
+    setConfig({ url: "/api/v1/reportData", batchSize: 1 });
+    const subscriber = vi.fn();
+    const unsubscribe = subscribeReports(subscriber);
+    const onReport = vi.fn(() => {
+      throw new Error("onReport boom");
+    });
+
+    expect(() =>
+      dispatchReport({ type: "error", subType: "js", msg: "x" }, onReport),
+    ).not.toThrow();
+    expect(subscriber).toHaveBeenCalledWith({
+      type: "error",
+      subType: "js",
+      msg: "x",
+    });
+    expect(onReport).toHaveBeenCalledTimes(1);
+
+    await flushReportQueueAsync();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
   it("keeps a batch in the Outbox when delivery is not acknowledged", async () => {
     stubWindow();
     const fetchMock = vi

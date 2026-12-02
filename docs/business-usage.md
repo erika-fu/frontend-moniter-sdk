@@ -62,10 +62,33 @@ monitor.init({
 | `appId` | `string` | `""` | 应用/端标识 |
 | `userId` | `string` | `""` | 业务用户标识；SDK 不生成、不校验 |
 | `release` | `string` | `""` | 发布版本；附加到 JavaScript、Promise、Vue 和 React 错误 |
-| `isImageUpload` | `boolean` | `false` | true 用 Image GET 查询参数发送 |
+| `isImageUpload` | `boolean` | `false` | true 用 Image GET 查询参数发送（尽力而为旧路径；不上传 Replay） |
 | `batchSize` | `number` | `5` | 达到数量时发送；小数向下取整，负数变 0 |
+| `backgroundSync` | `boolean` | `false` | true 时在已有 Service Worker 上注册可选的 Background Sync 重试触发器 |
 
 配置只更新已提供字段，`false` 和 `0` 也会生效。实际批处理把 `batchSize: 0` 按单条发送，避免数据永远留在缓存。
+
+### 耐久投递：默认启用、巡检与回退
+
+默认（`isImageUpload: false`）走 IndexedDB Outbox + 版本化确认协议。用命名导出检查健康度：
+
+```ts
+import { getDeliveryHealth } from "frontend-moniter-sdk";
+
+const health = getDeliveryHealth();
+console.log(health.state, health.pendingRecords, health.degraded);
+```
+
+需要回退到尽力而为传输时：
+
+```ts
+monitor.init({
+  url: "/api/v1/reportData",
+  isImageUpload: true, // 无 Outbox 确认；不上传 Replay
+});
+```
+
+协议细节、容量与 Background Sync 见 [Reporting 上报链路](reporting.md)；浏览器实测边界见 [Durable delivery validation](durable-delivery-validation.md)。
 
 `batchSize` 只控制普通监控报告的批量发送，不控制 Replay 事件。当前 demo 在 [demo/src/main.ts](../demo/src/main.ts) 中显式配置 `batchSize: 1`，因此普通性能、行为和错误报告按每批 1 条发送；Replay 仍按自己的片段限制收集和上报，不会被这个值拆散。Replay 默认最多保留 1000 个事件或 5 MiB 数据，服务端还会限制单个片段最长 30 分钟，详见 [Replay 会话录屏](replay.md) 和 [Server 服务端文档](server.md)。
 

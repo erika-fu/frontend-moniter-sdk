@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Durable delivery browser fixture</title>
+  </head>
+  <body>
+    <h1>Durable delivery browser fixture</h1>
+    <p id="status">loading</p>
+    <script src="/sdk.iife.js"></script>
+    <script>
+      (function () {
+        var Monitor = window.FrontendMonitor;
+        if (!Monitor || typeof Monitor.init !== "function") {
+          document.getElementById("status").textContent = "sdk-missing";
+          throw new Error("FrontendMonitor IIFE failed to load");
+        }
+
+        function outboxCount() {
+          return new Promise(function (resolve, reject) {
+            if (typeof indexedDB === "undefined") {
+              resolve(-1);
+              return;
+            }
+            var request = indexedDB.open("frontend-moniter-sdk-outbox", 1);
+            request.onerror = function () {
+              reject(request.error || new Error("open failed"));
+            };
+            request.onupgradeneeded = function () {
+              var db = request.result;
+              if (!db.objectStoreNames.contains("pending")) {
+                db.createObjectStore("pending", { keyPath: "id" });
+              }
+            };
+            request.onsuccess = function () {
+              var db = request.result;
+              try {
+                var tx = db.transaction("pending", "readonly");
+                var count = tx.objectStore("pending").count();
+                count.onsuccess = function () {
+                  resolve(count.result);
+                };
+                count.onerror = function () {
+                  reject(count.error || new Error("count failed"));
+                };
+              } catch (error) {
+                reject(error);
+              }
+            };
+          });
+        }
+
+        window.__durableFixture = {
+          init: function (url, options) {
+            options = options || {};
+            Monitor.init({
+              url: url,
+              projectName: "browser-fixture",
+              appId: options.appId || "browser-fixture",
+              userId: "browser-user",
+              release: "browser@e2e",
+              batchSize: 1,
+            });
+          },
+          report: function (data) {
+            return Monitor.lazyReportBatch(data);
+          },
+          flush: function () {
+            return Monitor.flushReportQueue();
+          },
+          health: function () {
+            return Monitor.getDeliveryHealth();
+          },
+          outboxCount: outboxCount,
+          breakIndexedDb: function () {
+            Object.defineProperty(window, "indexedDB", {
+              configurable: true,
+              get: function () {
+                return undefined;
+              },
+            });
+          },
+        };
+
+        document.getElementById("status").textContent = "ready";
+      })();
+    </script>
+  </body>
+</html>

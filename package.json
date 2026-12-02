@@ -36,6 +36,7 @@
     "server": "tsx server/index.ts",
     "test": "vitest run",
     "test:e2e": "vitest run test/operationalE2E.test.ts",
+    "test:browser": "npm run build && vitest run --config vitest.browser.config.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "typecheck:server": "npm --workspace server run typecheck",
@@ -63,6 +64,7 @@
   "devDependencies": {
     "@types/node": "^22.20.5",
     "fake-indexeddb": "^6.2.8",
+    "playwright": "^1.49.1",
     "rollup": "^4.52.5",
     "rollup-plugin-dts": "6.3.0",
     "tsx": "^4.20.6",

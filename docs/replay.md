@@ -359,6 +359,8 @@ rrweb eventWithTime
 
 回放块只走前台 `fetch`，不会通过 Beacon/keepalive 交接；刷新页面或网络恢复后，未确认的块会以原始 `replayId` 与 `replayOffset` 继续上传。服务端用 `status`、`chunkCount`、`missingChunks` 区分完整可播放（`ready`）与缺少 Full Snapshot 或块（`incomplete`）。协议细节见 [reporting](reporting.md) §8“Replay 回放块”。
 
+**与耐久投递的关系：** Replay 默认走与普通报告相同的 Outbox 确认路径；`isImageUpload: true` 会关闭 Replay 上传（Image 无法读取确认，也不适合大载荷）。用 `getDeliveryHealth()` 观察 `capacity.replay` 与 `pendingRecords`；完整迁移/回退说明见 [reporting](reporting.md) 与 [durable-delivery-validation](durable-delivery-validation.md)。
+
 ## 3. 会话生命周期
 
 `getReplaySession()` 在录制中返回当前状态的副本，修改该对象不会影响 SDK 内部状态；未录制或 rrweb 启动失败时返回 `undefined`：

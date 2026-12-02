@@ -565,6 +565,14 @@ Replay 以**持久、独立确认的回放块**上传，保留原有的错误前
 
 `missingChunks` 只能发现低于已收到最大序号的缺口；尾部的块如果从未到达（例如页面在继续录制期间被关闭），回放仍按已收到的部分标记为 `ready`。
 
+### 迁移、巡检与回退
+
+- **默认即耐久投递**：`isImageUpload: false`（默认）时，普通报告与 Replay 回放块先写入 IndexedDB Outbox，仅在版本化接口的 `acceptedIds` 确认后删除。无需额外开关即可启用。
+- **巡检投递健康**：调用 `getDeliveryHealth()` 观察 `pendingRecords`、`state`（`healthy` / `warning` / `degraded` / `storage-full`）、`degraded`、`lastAckLatencyMs`、`permanentRejections`、`capacity`、以及可选的 `backgroundTrigger`。`pendingRecords` 下降且出现 `lastAckLatencyMs` 才表示 collector 已确认；Background Sync 的 `registered` 只表示触发器可用。
+- **回退到尽力而为**：`init({ isImageUpload: true })` 恢复旧的 Image GET 路径（无 Outbox 确认语义，且不上传 Replay）。适用于仅兼容旧采集端或只能发 GET 的环境。
+- **可选加速**：`init({ backgroundSync: true })` 在应用已有 Service Worker 时注册一次 Background Sync；前台重试在无 SW 时仍然完整正确。保证边界与浏览器实测见 [durable-delivery-validation](durable-delivery-validation.md)。
+- **服务端视角**：配套服务在 `/api/v1/reportData` 上始终提供耐久确认契约；客户端默认 Outbox 路径依赖 `acceptedIds`，回退 Image 模式只改客户端配置，服务仍同时接受版本化 POST。服务健康用 `GET /api/v1/health` 与查询 API；客户端待投递用 `getDeliveryHealth()`。
+
 ## 9. 最小配置
 
 ```ts
@@ -825,6 +833,13 @@ The `session` objects in `GET /api/v1/replays` and `GET /api/v1/replays/:replayI
 
 Replay events still held only in the pre-error buffer are not uploaded merely because the page is hidden or unloaded. See [Replay](replay.md) for lifecycle, privacy controls, and limits.
 
+### Migration, health inspection, and rollback
+
+- **Durable by default**: with `isImageUpload: false` (the default), ordinary reports and Replay chunks are written to the IndexedDB Outbox first and deleted only after a versioned `acceptedIds` acknowledgement. No extra flag is required to opt in.
+- **Inspect delivery health**: call `getDeliveryHealth()` for `pendingRecords`, `state` (`healthy` / `warning` / `degraded` / `storage-full`), `degraded`, `lastAckLatencyMs`, `permanentRejections`, `capacity`, and optional `backgroundTrigger`. Falling `pendingRecords` plus `lastAckLatencyMs` means the collector acknowledged; a Background Sync `registered` state only means the trigger is available.
+- **Roll back to best-effort**: `init({ isImageUpload: true })` restores the legacy Image GET path (no Outbox acknowledgement semantics, and Replay is not uploaded). Use this only when the collector cannot acknowledge or can accept GET-only traffic.
+- **Optional accelerator**: `init({ backgroundSync: true })` registers one Background Sync against an application-owned Service Worker; foreground retry remains complete without a Service Worker. Guarantee boundary and browser observed coverage are in [durable-delivery-validation](durable-delivery-validation.md).
+
 ## 9. Server ingestion
 
 The bundled server:
@@ -837,3 +852,7 @@ The bundled server:
 6. acknowledges durably accepted ids as `{ "status": "accepted", "acceptedIds": [...] }` on the versioned endpoint.
 
 Invalid input returns `400`, oversized reports or Replay-limit violations return `413`, unsupported methods return `405`, and unexpected processing failures return `500` with `Retry-After: 5`. The default request-size limit is 1 MiB.
+
+### Client opt-in, health, and rollback (service view)
+
+The bundled service always speaks the durable acknowledgement contract on `/api/v1/reportData`. Clients opt in by keeping `isImageUpload: false` (default) so the SDK Outbox deletes only after `acceptedIds`. Operators inspect client-side delivery with `getDeliveryHealth()` (pending/degraded/capacity); the service side of health is ordinary query APIs plus `GET /api/v1/health`. Rolling a client back to best-effort means `isImageUpload: true` (Image GET, no Replay upload); the service continues to accept versioned POST clients unchanged. See [durable-delivery-validation](durable-delivery-validation.md).
