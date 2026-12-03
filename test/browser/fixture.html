@@ -16,10 +16,10 @@
           throw new Error("FrontendMonitor IIFE failed to load");
         }
 
-        function outboxCount() {
+        function openOutbox() {
           return new Promise(function (resolve, reject) {
             if (typeof indexedDB === "undefined") {
-              resolve(-1);
+              resolve(null);
               return;
             }
             var request = indexedDB.open("frontend-moniter-sdk-outbox", 1);
@@ -33,7 +33,17 @@
               }
             };
             request.onsuccess = function () {
-              var db = request.result;
+              resolve(request.result);
+            };
+          });
+        }
+
+        function outboxCount() {
+          return openOutbox().then(function (db) {
+            if (!db) {
+              return -1;
+            }
+            return new Promise(function (resolve, reject) {
               try {
                 var tx = db.transaction("pending", "readonly");
                 var count = tx.objectStore("pending").count();
@@ -46,7 +56,72 @@
               } catch (error) {
                 reject(error);
               }
-            };
+            });
+          });
+        }
+
+        /**
+         * Read pending Outbox rows for structured-envelope observation.
+         * Returns summary fields only (no full payload dump).
+         */
+        function outboxPeek() {
+          return openOutbox().then(function (db) {
+            if (!db) {
+              return [];
+            }
+            return new Promise(function (resolve, reject) {
+              try {
+                var tx = db.transaction("pending", "readonly");
+                var request = tx.objectStore("pending").getAll();
+                request.onsuccess = function () {
+                  var rows = request.result || [];
+                  resolve(
+                    rows.map(function (row) {
+                      var envelope = row.envelope;
+                      var data0 =
+                        envelope &&
+                        envelope.data &&
+                        envelope.data[0]
+                          ? envelope.data[0]
+                          : undefined;
+                      return {
+                        id: row.id,
+                        kind: row.kind || "report",
+                        hasEnvelope: envelope !== undefined && envelope !== null,
+                        hasEncodedBody: typeof row.encodedBody === "string",
+                        envelopeId:
+                          envelope && typeof envelope.id === "string"
+                            ? envelope.id
+                            : undefined,
+                        envelopeType:
+                          data0 && typeof data0.type === "string"
+                            ? data0.type
+                            : undefined,
+                        msg:
+                          data0 && typeof data0.msg === "string"
+                            ? data0.msg
+                            : undefined,
+                        target:
+                          data0 && typeof data0.target === "string"
+                            ? data0.target
+                            : undefined,
+                        replayId:
+                          envelope &&
+                          envelope.replayChunk &&
+                          typeof envelope.replayChunk.replayId === "string"
+                            ? envelope.replayChunk.replayId
+                            : undefined,
+                      };
+                    }),
+                  );
+                };
+                request.onerror = function () {
+                  reject(request.error || new Error("getAll failed"));
+                };
+              } catch (error) {
+                reject(error);
+              }
+            });
           });
         }
 
@@ -72,6 +147,37 @@
             return Monitor.getDeliveryHealth();
           },
           outboxCount: outboxCount,
+          outboxPeek: outboxPeek,
+          startReplay: function (options) {
+            options = options || {};
+            if (typeof Monitor.observeReplay === "function") {
+              Monitor.observeReplay(options);
+              return true;
+            }
+            if (typeof Monitor.replay === "function") {
+              Monitor.replay(options);
+              return true;
+            }
+            return false;
+          },
+          getReplaySession: function () {
+            if (typeof Monitor.getReplaySession === "function") {
+              return Monitor.getReplaySession();
+            }
+            return undefined;
+          },
+          flushReplayOnError: function () {
+            if (typeof Monitor.flushReplayOnError === "function") {
+              Monitor.flushReplayOnError();
+              return true;
+            }
+            return false;
+          },
+          stopReplay: function () {
+            if (typeof Monitor.stopObserveReplay === "function") {
+              Monitor.stopObserveReplay();
+            }
+          },
           breakIndexedDb: function () {
             Object.defineProperty(window, "indexedDB", {
               configurable: true,

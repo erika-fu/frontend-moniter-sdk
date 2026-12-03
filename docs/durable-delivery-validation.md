@@ -6,7 +6,7 @@ This note documents the release-quality regression and fault-injection coverage 
 
 | Claim | Supported? |
 | --- | --- |
-| Local persistence of encoded Outbox records (when IndexedDB succeeds) | Yes |
+| Local persistence of structured Outbox envelopes (when IndexedDB succeeds); legacy pre-encoded bodies remain readable | Yes |
 | Deletion only after a validated collector acknowledgement (`acceptedIds`) | Yes |
 | Collector deduplication by stable envelope `id` (at-least-once attempts) | Yes |
 | Absolute browser-to-collector delivery under every unload, policy, or storage failure | **No** |
@@ -17,7 +17,7 @@ Browser automation results below are **observed coverage**, not browser guarante
 
 | Command | What it covers |
 | --- | --- |
-| `npm test` | SDK unit/integration: Outbox, retries, lifecycle, capacity, Background Sync, Replay chunks, callback isolation, collector acknowledgement |
+| `npm test` | SDK unit/integration: structured Outbox persistence, ordinary/Replay structured delivery, retries, lifecycle, capacity, Background Sync, callback isolation, collector acknowledgement |
 | `npm run test:e2e` | Demo-shaped Error / Performance / Behavior / Replay ingest against the persistent SQLite service and platform-query APIs |
 | `npm run test:browser` | Real Chromium + CDP/network fault injection via `vitest.browser.config.ts` (requires `npx playwright install chromium` once) |
 | `npm run check` | `typecheck:all` + unit suite + production builds |
@@ -28,6 +28,9 @@ These are **observed** Chromium results. CDP full-offline also blocks localhost 
 
 | Scenario | How it is injected | Observed behaviour |
 | --- | --- | --- |
+| Structured ordinary ack | Collector abort while enqueueing, then unblock + flush | IndexedDB row has `envelope` (no `encodedBody`); after ack, Outbox is empty and collector stores the event |
+| Structured identity after reload | Collector abort, capture envelope id, full reload, then `init()` | Same Outbox `id` / `envelope.id` survive reload and deliver once the collector is reachable |
+| Structured Replay chunk | `observeReplay({ postErrorDuration: 0 })` + `flushReplayOnError()` under collector abort | Error-window Replay flush persists chunk rows as structured envelopes; after unblock they acknowledge and appear in `/api/v1/replays` |
 | Offline → reconnect | CDP offline, then restore + `online` | Record stays in IndexedDB/`pendingRecords` while offline; after reconnect + flush, collector stores the event and pending drops to 0 |
 | Full page reload before acknowledgement | Collector route abort, then real `page.goto` + `init()` | Unacked Outbox survives reload; delivery resumes when the collector is reachable again |
 | Hidden page while unacked | Collector route abort + synthetic `visibilitychange` → `hidden` | Pending records are **not** cleared (handoff must not imply acknowledgement) |

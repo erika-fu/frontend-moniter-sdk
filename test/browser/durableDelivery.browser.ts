@@ -168,6 +168,215 @@ async function unblockCollector(page: Page, reportUrl: string): Promise<void> {
 
 describe("browser durable delivery (observed coverage)", () => {
   it(
+    "persists an ordinary event as a structured Outbox envelope, then removes it after acknowledgement",
+    async () => {
+      const appId = "browser-structured-ordinary";
+      const { page, collectorBase, reportUrl } = await startStack(appId);
+      await blockCollector(page, reportUrl);
+
+      await page.evaluate(() => {
+        window.__durableFixture.report({
+          type: "error",
+          subType: "js",
+          msg: "structured-ordinary-ack",
+        });
+        window.__durableFixture.flush();
+      });
+
+      const pending = await waitFor(
+        () => page.evaluate(() => window.__durableFixture.outboxPeek()),
+        (rows) => rows.length >= 1,
+      );
+      expect(pending[0]).toMatchObject({
+        hasEnvelope: true,
+        hasEncodedBody: false,
+        envelopeType: "error",
+        msg: "structured-ordinary-ack",
+      });
+      expect(pending[0]?.envelopeId).toBe(pending[0]?.id);
+
+      await unblockCollector(page, reportUrl);
+      await page.evaluate(() => {
+        window.__durableFixture.flush();
+      });
+
+      await waitFor(
+        () => page.evaluate(() => window.__durableFixture.health()),
+        (health) => health.pendingRecords === 0,
+      );
+      const afterAck = await page.evaluate(() =>
+        window.__durableFixture.outboxPeek(),
+      );
+      expect(afterAck).toEqual([]);
+
+      const events = (await (
+        await fetch(
+          `${collectorBase}/api/v1/events?appId=${appId}&page=1&pageSize=10`,
+        )
+      ).json()) as {
+        events: {
+          total: number;
+          items: Array<{ data: { msg?: string } }>;
+        };
+      };
+      expect(
+        events.events.items.some(
+          (item) => item.data?.msg === "structured-ordinary-ack",
+        ),
+      ).toBe(true);
+    },
+    30_000,
+  );
+
+  it(
+    "retries a recoverable delivery failure with the same structured envelope identity",
+    async () => {
+      const appId = "browser-structured-retry";
+      const { page, collectorBase, reportUrl, pageUrl } =
+        await startStack(appId);
+      await blockCollector(page, reportUrl);
+
+      await page.evaluate(() => {
+        window.__durableFixture.report({
+          type: "behavior",
+          subType: "click",
+          target: "structured-retry",
+        });
+        window.__durableFixture.flush();
+      });
+
+      const beforeReload = await waitFor(
+        () => page.evaluate(() => window.__durableFixture.outboxPeek()),
+        (rows) => rows.length >= 1 && rows[0]?.hasEnvelope === true,
+      );
+      const frozenId = beforeReload[0]!.id;
+      const frozenEnvelopeId = beforeReload[0]!.envelopeId;
+      const frozenTarget = beforeReload[0]!.target;
+      expect(frozenEnvelopeId).toBe(frozenId);
+      expect(frozenTarget).toBe("structured-retry");
+      expect(beforeReload[0]?.hasEncodedBody).toBe(false);
+      expect(beforeReload[0]?.envelopeType).toBe("behavior");
+
+      await page.goto(pageUrl);
+      await page.waitForFunction(
+        () => document.getElementById("status")?.textContent === "ready",
+      );
+
+      const afterReload = await waitFor(
+        () => page.evaluate(() => window.__durableFixture.outboxPeek()),
+        (rows) => rows.some((row) => row.id === frozenId),
+      );
+      const surviving = afterReload.find((row) => row.id === frozenId)!;
+      expect(surviving).toMatchObject({
+        id: frozenId,
+        envelopeId: frozenEnvelopeId,
+        target: frozenTarget,
+        envelopeType: "behavior",
+        hasEnvelope: true,
+        hasEncodedBody: false,
+      });
+
+      await unblockCollector(page, reportUrl);
+      await page.evaluate(
+        ({ url, id }) => {
+          window.__durableFixture.init(url, { appId: id });
+        },
+        { url: reportUrl, id: appId },
+      );
+
+      await waitFor(
+        () => page.evaluate(() => window.__durableFixture.health()),
+        (health) => health.pendingRecords === 0,
+      );
+
+      const events = (await (
+        await fetch(
+          `${collectorBase}/api/v1/events?appId=${appId}&page=1&pageSize=10`,
+        )
+      ).json()) as {
+        events: {
+          items: Array<{ id?: string; data: { target?: string } }>;
+        };
+      };
+      expect(
+        events.events.items.some(
+          (item) => item.data?.target === frozenTarget,
+        ),
+      ).toBe(true);
+    },
+    30_000,
+  );
+
+  it(
+    "persists Replay chunks as structured Outbox envelopes when recording is available",
+    async () => {
+      const appId = "browser-structured-replay";
+      const { page, collectorBase, reportUrl } = await startStack(appId);
+      await blockCollector(page, reportUrl);
+
+      // Replay stays in-memory until an error flush; postErrorDuration: 0 seals immediately.
+      const started = await page.evaluate(() =>
+        window.__durableFixture.startReplay({ postErrorDuration: 0 }),
+      );
+      expect(started).toBe(true);
+
+      await waitFor(
+        () => page.evaluate(() => window.__durableFixture.getReplaySession()),
+        (session) => session != null && typeof session.replayId === "string",
+      );
+
+      await page.evaluate(() => {
+        const marker = document.createElement("button");
+        marker.id = "replay-marker";
+        marker.textContent = "replay-touch";
+        document.body.appendChild(marker);
+        marker.click();
+      });
+
+      const flushed = await page.evaluate(() =>
+        window.__durableFixture.flushReplayOnError(),
+      );
+      expect(flushed).toBe(true);
+
+      const pending = await waitFor(
+        () => page.evaluate(() => window.__durableFixture.outboxPeek()),
+        (rows) =>
+          rows.some(
+            (row) =>
+              row.kind === "replay-chunk" &&
+              row.hasEnvelope === true &&
+              row.hasEncodedBody === false,
+          ),
+        20_000,
+      );
+      const replayRow = pending.find((row) => row.kind === "replay-chunk")!;
+      expect(replayRow.envelopeId).toBe(replayRow.id);
+      expect(replayRow.replayId).toEqual(expect.any(String));
+      const frozenReplayId = replayRow.replayId!;
+
+      await unblockCollector(page, reportUrl);
+      await page.evaluate(() => {
+        window.__durableFixture.stopReplay();
+        window.__durableFixture.flush();
+      });
+
+      await waitFor(
+        () => page.evaluate(() => window.__durableFixture.health()),
+        (health) => health.pendingRecords === 0,
+        20_000,
+      );
+
+      const replays = (await (
+        await fetch(`${collectorBase}/api/v1/replays?appId=${appId}`)
+      ).json()) as { items: Array<{ replayId: string }> };
+      expect(
+        replays.items.some((item) => item.replayId === frozenReplayId),
+      ).toBe(true);
+    },
+    45_000,
+  );
+
+  it(
     "recovers pending Outbox records after offline → reconnect under throttling",
     async () => {
       const appId = "browser-offline";
@@ -184,10 +393,19 @@ describe("browser durable delivery (observed coverage)", () => {
       });
 
       const pendingWhileOffline = await waitFor(
-        () => page.evaluate(() => window.__durableFixture.outboxCount()),
-        (count) => count >= 1,
+        () => page.evaluate(() => window.__durableFixture.outboxPeek()),
+        (rows) =>
+          rows.some(
+            (row) =>
+              row.hasEnvelope === true &&
+              row.hasEncodedBody === false &&
+              row.msg === "offline-before-ack",
+          ),
       );
-      expect(pendingWhileOffline).toBeGreaterThanOrEqual(1);
+      const frozenOffline = pendingWhileOffline.find(
+        (row) => row.msg === "offline-before-ack",
+      )!;
+      expect(frozenOffline.envelopeId).toBe(frozenOffline.id);
 
       const healthOffline = await page.evaluate(() =>
         window.__durableFixture.health(),
@@ -373,6 +591,23 @@ declare global {
         persistenceFailures: number;
       };
       outboxCount: () => Promise<number>;
+      outboxPeek: () => Promise<
+        Array<{
+          id: string;
+          kind: string;
+          hasEnvelope: boolean;
+          hasEncodedBody: boolean;
+          envelopeId?: string;
+          envelopeType?: string;
+          msg?: string;
+          target?: string;
+          replayId?: string;
+        }>
+      >;
+      startReplay: (options?: { postErrorDuration?: number }) => boolean;
+      getReplaySession: () => { replayId?: string; sessionId?: string } | undefined;
+      flushReplayOnError: () => boolean;
+      stopReplay: () => void;
       breakIndexedDb: () => void;
     };
   }
