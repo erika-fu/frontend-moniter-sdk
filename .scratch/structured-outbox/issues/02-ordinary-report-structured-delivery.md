@@ -4,11 +4,15 @@
 
 **Blocked by:** 01: Persist structured Outbox envelopes with legacy compatibility.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Normal and error batches are persisted as structured envelopes and sent by JSON-encoding the stored envelope immediately before transport.
-- [ ] A retry retains the same event ID and business meaning, including captured context, without recollecting data or adding current runtime state.
-- [ ] A record is deleted only after the collector acknowledgement names its stable event ID.
-- [ ] Retry backoff, server retry guidance, permanent rejection diagnostics, category capacity governance, and memory fallback remain correct.
-- [ ] Page-hide and hidden-document handoff keep the existing budget and non-acknowledgement semantics while encoding only at the transport boundary.
-- [ ] Add focused tests for first delivery, retry, acknowledgement, lifecycle handoff, and serialization failure handling.
+- [x] Normal and error batches are persisted as structured envelopes and sent by JSON-encoding the stored envelope immediately before transport.
+- [x] A retry retains the same event ID and business meaning, including captured context, without recollecting data or adding current runtime state.
+- [x] A record is deleted only after the collector acknowledgement names its stable event ID.
+- [x] Retry backoff, server retry guidance, permanent rejection diagnostics, category capacity governance, and memory fallback remain correct.
+- [x] Page-hide and hidden-document handoff keep the existing budget and non-acknowledgement semantics while encoding only at the transport boundary.
+- [x] Add focused tests for first delivery, retry, acknowledgement, lifecycle handoff, and serialization failure handling.
+
+## Comments
+
+Implemented on top of issue 01's structured persistence. Transport-boundary `JSON.stringify` failures permanently reject (diagnostics retained) for both foreground fetch and lifecycle handoff. Focused coverage in `test/ordinaryReportStructuredDelivery.test.ts`.

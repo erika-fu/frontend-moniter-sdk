@@ -13,7 +13,7 @@ import {
 } from "./queue.js";
 import {
     encodeOutboxBody,
-    outboxRecordBytes,
+    utf8ByteLength,
     type OutboxRecord,
 } from "./store.js";
 
@@ -147,6 +147,19 @@ export async function deliverOutboxRecord(
     );
 
     const startedAt = now();
+    let wireBody: string;
+    try {
+        wireBody = encodeOutboxBody(record);
+    } catch (error) {
+        clearTimeout(timer);
+        return markRejected(
+            record,
+            0,
+            error instanceof Error ? error.message : "serialize_error",
+            now(),
+        );
+    }
+
     let response: Response;
     let body: unknown;
     try {
@@ -157,7 +170,7 @@ export async function deliverOutboxRecord(
         const init: RequestInit = {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: encodeOutboxBody(record),
+            body: wireBody,
             signal: controller.signal,
         };
         if (options.keepalive) {
@@ -280,7 +293,21 @@ export function handoffPendingForLifecycle(
             continue;
         }
 
-        const bytes = outboxRecordBytes(record);
+        let bytes: number;
+        let wireBody: string;
+        try {
+            wireBody = encodeOutboxBody(record);
+            bytes = utf8ByteLength(wireBody);
+        } catch (error) {
+            // Unencodable envelopes never fit a budget and can never be sent.
+            void markRejected(
+                record,
+                0,
+                error instanceof Error ? error.message : "serialize_error",
+                now,
+            );
+            continue;
+        }
         if (bytes > remaining) {
             result.deferred.push(record.id);
             continue;
@@ -322,7 +349,7 @@ export function handoffPendingForLifecycle(
         remaining -= bytes;
         let accepted = false;
         try {
-            accepted = beacon(url, encodeOutboxBody(record));
+            accepted = beacon(url, wireBody);
         } catch {
             accepted = false;
         }
