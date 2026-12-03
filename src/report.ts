@@ -21,7 +21,11 @@ import {
     requestStoragePersistence,
     resetStoragePersistenceForTests,
 } from "./outbox/persistence.js";
-import type { OutboxCategory, OutboxRecord } from "./outbox/store.js";
+import {
+    freezeEnvelope,
+    type OutboxCategory,
+    type OutboxRecord,
+} from "./outbox/store.js";
 
 export { getDeliveryHealth };
 export type {
@@ -312,7 +316,7 @@ function sealReplayStage(replayId: string): boolean {
         });
         const record: OutboxRecord = {
             id: envelope.id,
-            encodedBody: JSON.stringify(envelope),
+            envelope: freezeEnvelope(envelope),
             createdAt: nextCreatedAt(),
             kind: "replay-chunk",
             category: "replay",
@@ -580,7 +584,7 @@ function createBatchRecord(
         const envelope = createEnvelope(items);
         return {
             id: envelope.id,
-            encodedBody: JSON.stringify(envelope),
+            envelope: freezeEnvelope(envelope),
             createdAt: nextCreatedAt(),
             category,
         };

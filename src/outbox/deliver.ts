@@ -6,13 +6,16 @@ import {
     recordRetry,
 } from "./health.js";
 import {
-    byteLength,
     loadRecords,
     pendingSnapshot,
     removeRecords,
     saveRecord,
 } from "./queue.js";
-import type { OutboxRecord } from "./store.js";
+import {
+    encodeOutboxBody,
+    outboxRecordBytes,
+    type OutboxRecord,
+} from "./store.js";
 
 export type DeliveryOutcome =
     | { kind: "acknowledged"; id: string; latencyMs: number }
@@ -128,7 +131,8 @@ async function markRejected(
 /**
  * POST one stored envelope. The record is deleted only when a valid
  * acknowledgement names its id; otherwise it is rescheduled (retryable) or
- * marked rejected (permanent). The same encoded body is sent every time.
+ * marked rejected (permanent). Legacy records resent their original body;
+ * structured records encode the frozen envelope at this boundary only.
  */
 export async function deliverOutboxRecord(
     record: OutboxRecord,
@@ -153,7 +157,7 @@ export async function deliverOutboxRecord(
         const init: RequestInit = {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: record.encodedBody,
+            body: encodeOutboxBody(record),
             signal: controller.signal,
         };
         if (options.keepalive) {
@@ -276,7 +280,7 @@ export function handoffPendingForLifecycle(
             continue;
         }
 
-        const bytes = byteLength(record.encodedBody);
+        const bytes = outboxRecordBytes(record);
         if (bytes > remaining) {
             result.deferred.push(record.id);
             continue;
@@ -318,7 +322,7 @@ export function handoffPendingForLifecycle(
         remaining -= bytes;
         let accepted = false;
         try {
-            accepted = beacon(url, record.encodedBody);
+            accepted = beacon(url, encodeOutboxBody(record));
         } catch {
             accepted = false;
         }

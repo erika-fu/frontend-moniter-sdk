@@ -9,7 +9,9 @@ import { LIFECYCLE_BUDGET_BYTES } from "../src/outbox/deliver.js";
 import { enqueueRecord } from "../src/outbox/queue.js";
 import {
     clearOutboxForTests,
+    encodeOutboxBody,
     listOutboxRecords,
+    outboxRecordBytes,
     putOutboxRecord,
     resetOutboxConnectionForTests,
     type OutboxRecord,
@@ -445,7 +447,7 @@ describe("retry scheduling and lifecycle handoff", () => {
         expect(browser.sendBeacon).toHaveBeenCalledTimes(1);
         expect(browser.sendBeacon.mock.calls[0]?.[0]).toBe(URL);
         const [stored] = await listOutboxRecords();
-        expect(stored?.encodedBody).toBe(
+        expect(encodeOutboxBody(stored!)).toBe(
             browser.sendBeacon.mock.calls[0]?.[1],
         );
         expect(getDeliveryHealth().pendingRecords).toBe(1);
@@ -583,8 +585,7 @@ describe("retry scheduling and lifecycle handoff", () => {
         const [stored] = await listOutboxRecords();
         expect(getDeliveryHealth()).toMatchObject({
             pendingRecords: 1,
-            pendingBytes: new TextEncoder().encode(stored!.encodedBody)
-                .byteLength,
+            pendingBytes: outboxRecordBytes(stored!),
             retryCount: 1,
             lastAckLatencyMs: undefined,
             degraded: false,

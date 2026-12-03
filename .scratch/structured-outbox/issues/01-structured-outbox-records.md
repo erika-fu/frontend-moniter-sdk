@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] New ordinary-report and Replay records stored in IndexedDB contain a structured, normalized envelope rather than a pre-encoded JSON string.
-- [ ] Existing persisted legacy records can still be loaded, delivered, acknowledged, and removed after an SDK upgrade.
-- [ ] Event ID, capture timestamp, environment/context snapshot, and payload remain semantically unchanged after enqueue.
-- [ ] Storage failure fallback, capacity accounting, and delivery-health byte metrics continue to work for both record formats.
-- [ ] Add focused tests covering structured persistence, semantic immutability, and legacy-record compatibility.
+- [x] New ordinary-report and Replay records stored in IndexedDB contain a structured, normalized envelope rather than a pre-encoded JSON string.
+- [x] Existing persisted legacy records can still be loaded, delivered, acknowledged, and removed after an SDK upgrade.
+- [x] Event ID, capture timestamp, environment/context snapshot, and payload remain semantically unchanged after enqueue.
+- [x] Storage failure fallback, capacity accounting, and delivery-health byte metrics continue to work for both record formats.
+- [x] Add focused tests covering structured persistence, semantic immutability, and legacy-record compatibility.

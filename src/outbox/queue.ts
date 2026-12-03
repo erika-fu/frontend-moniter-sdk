@@ -21,7 +21,9 @@ import {
     classifyStorageError,
     deleteOutboxRecords,
     listOutboxRecords,
+    outboxRecordBytes,
     putOutboxRecord,
+    utf8ByteLength,
     type OutboxCategory,
     type OutboxRecord,
 } from "./store.js";
@@ -69,10 +71,7 @@ export function hydrateOutbox(): Promise<void> {
 }
 
 export function byteLength(value: string): number {
-    if (typeof TextEncoder !== "undefined") {
-        return new TextEncoder().encode(value).byteLength;
-    }
-    return value.length;
+    return utf8ByteLength(value);
 }
 
 function byCreatedAt(a: OutboxRecord, b: OutboxRecord): number {
@@ -82,7 +81,8 @@ function byCreatedAt(a: OutboxRecord, b: OutboxRecord): number {
 function enforceMemoryBound(): void {
     let bytes = 0;
     for (const id of memoryOnly) {
-        bytes += byteLength(mirror.get(id)?.encodedBody ?? "");
+        const stored = mirror.get(id);
+        bytes += stored ? outboxRecordBytes(stored) : 0;
     }
 
     let dropped = 0;
@@ -93,7 +93,8 @@ function enforceMemoryBound(): void {
         ) {
             break;
         }
-        bytes -= byteLength(mirror.get(id)?.encodedBody ?? "");
+        const stored = mirror.get(id);
+        bytes -= stored ? outboxRecordBytes(stored) : 0;
         memoryOnly.delete(id);
         mirror.delete(id);
         dropped += 1;
@@ -125,7 +126,7 @@ function categoryUsage(category: OutboxCategory, excludeId?: string) {
             countsTowardCapacity(stored) &&
             categoryOf(stored) === category
         ) {
-            addToUsage(usage, byteLength(stored.encodedBody), stored.createdAt);
+            addToUsage(usage, outboxRecordBytes(stored), stored.createdAt);
         }
     }
     return usage;
@@ -137,7 +138,7 @@ function categoryUsage(category: OutboxCategory, excludeId?: string) {
  */
 function admitOrRefuse(record: OutboxRecord): boolean {
     const category = categoryOf(record);
-    const bytes = byteLength(record.encodedBody);
+    const bytes = outboxRecordBytes(record);
     const decision = admissionDecision(
         categoryUsage(category, record.id),
         bytes,
@@ -245,7 +246,7 @@ async function pruneRejectedRecords(): Promise<void> {
     await removeRecords(ids);
 }
 
-/** Persist updated retry metadata; the encoded body never changes. */
+/** Persist updated retry metadata; the frozen envelope / body never changes. */
 export async function saveRecord(record: OutboxRecord): Promise<void> {
     mirror.set(record.id, record);
     if (record.status === "rejected") {
@@ -310,7 +311,7 @@ export function queueStats(): QueueStats {
             stats.rejectedRecords += 1;
             continue;
         }
-        const bytes = byteLength(record.encodedBody);
+        const bytes = outboxRecordBytes(record);
         stats.pendingRecords += 1;
         stats.pendingBytes += bytes;
         if (countsTowardCapacity(record)) {

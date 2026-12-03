@@ -7,6 +7,7 @@ import { createReportServer } from "../server/index.js";
 import { handoffPendingForLifecycle } from "../src/outbox/deliver.js";
 import {
     clearOutboxForTests,
+    encodeOutboxBody,
     listOutboxRecords,
     resetOutboxConnectionForTests,
 } from "../src/outbox/store.js";
@@ -150,7 +151,8 @@ describe("durable replay chunk delivery", () => {
 
         const [stored] = await listOutboxRecords();
         expect(stored?.id).toBe("replay-chunk-replay-1-0");
-        expect(JSON.parse(stored!.encodedBody)).toMatchObject({
+        expect(stored!.encodedBody).toBeUndefined();
+        expect(stored!.envelope).toMatchObject({
             protocolVersion: 1,
             id: "replay-chunk-replay-1-0",
             replayChunk: { replayId: "replay-1", sessionId: "session-1", index: 0 },
@@ -223,7 +225,10 @@ describe("durable replay chunk delivery", () => {
         const records = await listOutboxRecords();
         const summary = records
             .map((entry) => {
-                const body = JSON.parse(entry.encodedBody);
+                const body = entry.envelope as {
+                    id: string;
+                    data: unknown[];
+                };
                 return [body.id, body.data.length];
             })
             .sort();
@@ -345,7 +350,9 @@ describe("durable replay chunk delivery", () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
         const resent = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
         expect(resent.id).toBe(before!.id);
-        expect(String(fetchMock.mock.calls[0]?.[1]?.body)).toBe(before!.encodedBody);
+        expect(String(fetchMock.mock.calls[0]?.[1]?.body)).toBe(
+            encodeOutboxBody(before!),
+        );
         expect(resent.data.map((entry: ReplayItem) => entry.replayOffset)).toEqual([0, 1500]);
         expect(resent.data.every((entry: ReplayItem) => entry.replayId === "replay-1")).toBe(true);
         expect(await listOutboxRecords()).toHaveLength(0);

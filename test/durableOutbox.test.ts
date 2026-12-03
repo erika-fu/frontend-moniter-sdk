@@ -82,7 +82,8 @@ describe("durable outbox delivery", () => {
         expect(before).toHaveLength(1);
         const original = before[0]!;
         expect(original.id).toMatch(/^id-/);
-        expect(JSON.parse(original.encodedBody)).toMatchObject({
+        expect(original.encodedBody).toBeUndefined();
+        expect(original.envelope).toMatchObject({
             protocolVersion: 1,
             id: original.id,
             data: [{ type: "behavior", subType: "click" }],
@@ -220,7 +221,9 @@ describe("durable outbox delivery", () => {
 
             const pending = await listOutboxRecords();
             expect(pending, testCase.name).toHaveLength(1);
-            expect(JSON.parse(pending[0]!.encodedBody).data[0]).toMatchObject({
+            expect(
+                (pending[0]!.envelope as { data: unknown[] }).data[0],
+            ).toMatchObject({
                 type: "performance",
                 subType: "fcp",
             });

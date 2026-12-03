@@ -9,13 +9,13 @@ import {
 } from "../src/outbox/capacity.js";
 import {
     MAX_REJECTED_DIAGNOSTIC_RECORDS,
-    byteLength,
     enqueueRecord,
     loadRecords,
 } from "../src/outbox/queue.js";
 import {
     clearOutboxForTests,
     listOutboxRecords,
+    outboxRecordBytes,
     resetOutboxConnectionForTests,
     type OutboxCategory,
     type OutboxRecord,
@@ -192,14 +192,14 @@ describe("Outbox capacity governance", () => {
         const { capacity } = getDeliveryHealth();
         expect(capacity.normal).toMatchObject({
             records: 2,
-            bytes: byteLength(normalA.encodedBody) + byteLength(normalB.encodedBody),
+            bytes: outboxRecordBytes(normalA) + outboxRecordBytes(normalB),
             oldestPendingAgeMs: 10_000,
             budget: { maxRecords: 10, maxBytes: 50_000 },
             state: "ok",
         });
         expect(capacity.error).toMatchObject({
             records: 1,
-            bytes: byteLength(errorA.encodedBody),
+            bytes: outboxRecordBytes(errorA),
             oldestPendingAgeMs: 2000,
             budget: { maxRecords: 5, maxBytes: 20_000 },
         });
@@ -269,8 +269,8 @@ describe("Outbox capacity governance", () => {
 
         const stored = (await listOutboxRecords()).map((item) => ({
             category: item.category,
-            types: JSON.parse(item.encodedBody).data.map(
-                (entry: { type: string }) => entry.type,
+            types: (item.envelope as { data: Array<{ type: string }> }).data.map(
+                (entry) => entry.type,
             ),
         }));
         expect(stored).toHaveLength(2);
@@ -644,7 +644,11 @@ describe("Outbox capacity governance", () => {
 
         const ordered = (await listOutboxRecords())
             .sort((a, b) => a.createdAt - b.createdAt)
-            .map((stored) => JSON.parse(stored.encodedBody).data[0].type);
+            .map((stored) => {
+                const data = (stored.envelope as { data: Array<{ type: string }> })
+                    .data;
+                return data[0]!.type;
+            });
         expect(ordered).toEqual(["behavior", "error"]);
         const createdAt = (await listOutboxRecords()).map(
             (stored) => stored.createdAt,

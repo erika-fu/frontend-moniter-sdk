@@ -82,7 +82,11 @@ describe("replay observer durable delivery", () => {
         await flushReportQueueAsync();
 
         const chunks = (await listOutboxRecords())
-            .map((entry) => JSON.parse(entry.encodedBody))
+            .map((entry) => entry.envelope as {
+                id: string;
+                replayChunk: { index: number; replayId: string; sessionId: string };
+                data: Array<{ replayOffset: number; event: { type: number } }>;
+            })
             .sort((left, right) => left.replayChunk.index - right.replayChunk.index);
         expect(chunks.map((chunk) => chunk.id)).toEqual([
             `replay-chunk-${session.replayId}-0`,
@@ -92,7 +96,7 @@ describe("replay observer durable delivery", () => {
             chunks.map((chunk) =>
                 chunk.data.map((item: { replayOffset: number }) => item.replayOffset)),
         ).toEqual([[0, 100], [200, 300]]);
-        expect(chunks[0].data[0].event.type).toBe(2);
+        expect(chunks[0]!.data[0]!.event.type).toBe(2);
         expect(
             chunks.every((chunk) =>
                 chunk.replayChunk.replayId === session.replayId &&

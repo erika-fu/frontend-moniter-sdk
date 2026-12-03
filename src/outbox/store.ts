@@ -46,8 +46,17 @@ export interface OutboxRecord {
      * those are inferred from `kind`.
      */
     category?: OutboxCategory | undefined;
-    /** Immutable encoded envelope; resent byte-for-byte on every attempt. */
-    encodedBody: string;
+    /**
+     * Structured, normalized envelope frozen at enqueue time. New SDK writes
+     * use this field; IndexedDB stores it as a structured-clone value.
+     */
+    envelope?: unknown | undefined;
+    /**
+     * Legacy pre-encoded JSON body from older SDK versions. Absent on records
+     * written by the current SDK. Retained so upgrades can still deliver
+     * pending records byte-for-byte.
+     */
+    encodedBody?: string | undefined;
     createdAt: number;
     /**
      * `replay-chunk` records carry Replay data. They are only ever delivered by
@@ -64,6 +73,45 @@ export interface OutboxRecord {
     /** `rejected` records are never retried; they stay for diagnostics. */
     status?: "pending" | "rejected" | undefined;
     rejection?: OutboxRejection | undefined;
+}
+
+/** UTF-8 size of a string; shared by capacity accounting and wire encoding. */
+export function utf8ByteLength(value: string): number {
+    if (typeof TextEncoder !== "undefined") {
+        return new TextEncoder().encode(value).byteLength;
+    }
+    return value.length;
+}
+
+/**
+ * Wire body for one Outbox record. Legacy records keep their original string;
+ * structured records are JSON-encoded only at the transport boundary.
+ */
+export function encodeOutboxBody(record: OutboxRecord): string {
+    if (typeof record.encodedBody === "string") {
+        return record.encodedBody;
+    }
+    if (record.envelope !== undefined) {
+        return JSON.stringify(record.envelope);
+    }
+    throw new Error("outbox_record_missing_payload");
+}
+
+/** UTF-8 byte length of the body that delivery would send for this record. */
+export function outboxRecordBytes(record: OutboxRecord): number {
+    return utf8ByteLength(encodeOutboxBody(record));
+}
+
+/**
+ * Snapshot an envelope so later mutations of the source object cannot change
+ * what was frozen at enqueue time. Falls back to JSON clone when structured
+ * clone is unavailable.
+ */
+export function freezeEnvelope(envelope: unknown): unknown {
+    if (typeof structuredClone === "function") {
+        return structuredClone(envelope);
+    }
+    return JSON.parse(JSON.stringify(envelope));
 }
 
 const DB_NAME = "frontend-moniter-sdk-outbox";
