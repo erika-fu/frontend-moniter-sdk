@@ -549,7 +549,7 @@ installOutboxSyncHandler(self, { url: "/api/v1/reportData" });
 
 Replay 以**持久、独立确认的回放块**上传，保留原有的错误前窗口、错误后继续录制、`replayId`、`sessionId` 和 `replayOffset` 语义。
 
-- 每个块是一个普通版本化 Envelope，`id` 为稳定的 `replay-chunk-<replayId>-<index>`，并带 `replayChunk: { replayId, sessionId?, index }`（`index` 为该回放内从 0 开始的块序号，范围 0–4095）。块在发送前先写入 IndexedDB Outbox（`kind: "replay-chunk"`），内容在每次重试时逐字节不变，只有 `acceptedIds` 命名该 `id` 的确认才允许删除。
+- 每个块是一个普通版本化 Envelope，`id` 为稳定的 `replay-chunk-<replayId>-<index>`，并带 `replayChunk: { replayId, sessionId?, index }`（`index` 为该回放内从 0 开始的块序号，范围 0–4095）。块在发送前先以结构化冻结信封写入 IndexedDB Outbox（`kind: "replay-chunk"`），仅在前台 HTTP 投递边界 `JSON.stringify`；重试保留同一 `replayId`、块序号、块 `id` 与已记录内容，不会重新采集或改写业务数据。只有 `acceptedIds` 命名该 `id` 的确认才允许删除。
 - Replay 块**只**走前台 `fetch`：生命周期（`hidden`/`pagehide`）交接不会挑选它们，无论大小；此时只会把尚未封口的块持久化。重新加载页面或网络恢复（`init()`、`online`、重新可见、退避到期）后继续上传未确认的块，原始标识与错误偏移不变。
 - 服务端对重复块返回 `202` 与同一 `id`，且不产生重复事件；乱序到达的块按 `replayOffset`、`replayChunk.index`、块内位置排序，而非到达顺序。已存储 Envelope 的重复提交不会再按会话上限校验，因此不会被误判为 `413`。
 - 超大块（超过请求体上限）或超过回放会话事件数/时长/体积上限，返回 `413`（`request_too_large` / `replay_limit_exceeded`）；SDK 将该块标记为永久拒绝，不再重试，并计入 `getDeliveryHealth().permanentRejections`。
@@ -815,7 +815,7 @@ Replay bypasses the shared report queue and ordinary `batchSize` so a coherent r
 
 Replay uploads as persistent, independently acknowledged chunks that keep the existing pre-error window, post-error continuation, `replayId`, `sessionId`, and `replayOffset` semantics.
 
-- A chunk is an ordinary versioned envelope whose `id` is the stable `replay-chunk-<replayId>-<index>` and which carries `replayChunk: { replayId, sessionId?, index }` (`index` is the 0-based chunk number within the replay, 0–4095). It is written to the IndexedDB Outbox (`kind: "replay-chunk"`) before any request, is resent byte-for-byte, and is deleted only by an acknowledgement whose `acceptedIds` names its `id`.
+- A chunk is an ordinary versioned envelope whose `id` is the stable `replay-chunk-<replayId>-<index>` and which carries `replayChunk: { replayId, sessionId?, index }` (`index` is the 0-based chunk number within the replay, 0–4095). It is written to the IndexedDB Outbox (`kind: "replay-chunk"`) as a frozen structured envelope before any request, JSON-encoded only at the foreground HTTP transport boundary, and resent with the same replay id, chunk index, chunk id, and recorded content (no recollection or mutation). It is deleted only by an acknowledgement whose `acceptedIds` names its `id`.
 - Replay chunks use **foreground `fetch` only**. Lifecycle (`hidden`/`pagehide`) handoff never selects them, whatever their size; at that point open chunks are only persisted. After a reload or recovered connectivity (`init()`, `online`, becoming visible, backoff expiry) unacknowledged chunks resume with their original identifiers and error offsets.
 - A duplicate chunk is re-acknowledged with the same `id` and creates no duplicate events. Out-of-order chunks are ordered by `replayOffset`, then `replayChunk.index`, then position inside the chunk, never by arrival. A duplicate of an already stored envelope is not re-validated against the replay session limits, so it is never misreported as `413`.
 - An oversize request body, or a chunk that pushes the replay past its event, duration, or byte limit, returns `413` (`request_too_large` / `replay_limit_exceeded`). The SDK marks that chunk permanently rejected, does not retry it, and counts it in `getDeliveryHealth().permanentRejections`.

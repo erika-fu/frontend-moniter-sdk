@@ -4,11 +4,15 @@
 
 **Blocked by:** 01: Persist structured Outbox envelopes with legacy compatibility.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] New Replay chunk records persist a structured frozen envelope in IndexedDB.
-- [ ] Retries preserve replay ID, chunk index, chunk ID, and recorded Replay content without recollection or mutation.
-- [ ] Replay chunk acknowledgement still removes only the acknowledged chunk record.
-- [ ] Chunk sizing, timed sealing, page-hide sealing, ordering, and incomplete-gap behaviour continue to work.
-- [ ] Replay is excluded from Beacon and keepalive lifecycle handoff and remains foreground-HTTP-only.
-- [ ] Add focused tests for structured Replay persistence, retry semantics, acknowledgement, and lifecycle restrictions.
+- [x] New Replay chunk records persist a structured frozen envelope in IndexedDB.
+- [x] Retries preserve replay ID, chunk index, chunk ID, and recorded Replay content without recollection or mutation.
+- [x] Replay chunk acknowledgement still removes only the acknowledged chunk record.
+- [x] Chunk sizing, timed sealing, page-hide sealing, ordering, and incomplete-gap behaviour continue to work.
+- [x] Replay is excluded from Beacon and keepalive lifecycle handoff and remains foreground-HTTP-only.
+- [x] Add focused tests for structured Replay persistence, retry semantics, acknowledgement, and lifecycle restrictions.
+
+## Comments
+
+Production Replay path already used `freezeEnvelope` at seal and `encodeOutboxBody` only at foreground HTTP (from issues 01/02). This ticket locks the contract with `test/replayStructuredDelivery.test.ts` (mirrors ordinary structured delivery) and updates `docs/reporting.md` Replay wording away from byte-for-byte resent bodies.
